@@ -175,9 +175,8 @@ class StepStatisticsUiTests(unittest.TestCase):
                     dialog.return_value.exec.assert_called_once()
                 with patch("main.QMessageBox.critical"):
                     panel.load_csv(root / "missing.csv")
-                self.assertFalse(panel.btn_step_stats.isEnabled())
-                # v2.17 records the selected path before attempting to read it.
-                self.assertEqual(panel.csv_path, root / "missing.csv")
+                self.assertTrue(panel.btn_step_stats.isEnabled())
+                self.assertEqual(panel.csv_path, path)
             finally:
                 panel.close()
                 panel.deleteLater()

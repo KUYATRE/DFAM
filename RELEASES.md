@@ -27,18 +27,18 @@ python -m venv .venv
 ## 버전을 완료할 때
 
 1. 원격 상태와 기존 태그를 확인하고 새 버전을 정한다.
-2. `CsvPlotApp.spec`의 `name`과 이 문서의 변경 이력을 갱신한다.
+2. `vMajor.Minor.Patch` 형식으로 앱 표시 버전(`fluent_ui.py`), 실행 파일 이름(`CsvPlotApp.spec`), 이 문서의 변경 이력을 함께 갱신한다. 호환성 변경, 기능 추가, 버그 수정에 따라 각각 Major, Minor, Patch를 올린다.
 3. 테스트를 실행하고 필요한 경우 실행 파일을 빌드해 확인한다.
 4. `git diff`와 스테이징 내역을 검토하고 관련 파일만 커밋한다.
 5. 같은 버전의 annotated tag를 만든 뒤 브랜치와 태그를 함께 푸시한다.
 6. 원격 브랜치와 태그가 해당 커밋을 가리키는지 확인한다.
 
-예를 들어 다음 버전이 v3.09이면, 파일을 검토하고 스테이징한 뒤 다음과 같이 기록한다.
+예를 들어 버그 수정 버전 v3.13.1은 파일을 검토하고 스테이징한 뒤 다음과 같이 기록한다.
 
 ```powershell
-git commit -m "Release v3.09: describe the change"
-git tag -a v3.09 -m "LogPlotter v3.09"
-git push --atomic origin HEAD refs/tags/v3.09
+git commit -m "Release v3.13.1: describe the change"
+git tag -a v3.13.1 -m "LogPlotter v3.13.1"
+git push --atomic origin HEAD refs/tags/v3.13.1
 ```
 
 이미 공개한 태그는 수정하지 않고 새 버전으로 기록한다.
@@ -54,6 +54,13 @@ git worktree add --detach ../DFAM-v2.17 v2.17
 ```
 
 ## 변경 이력
+
+### v3.13.1 — 2026-12-01
+
+- 그래프에서 센서마다 유효한 측정값을 따로 표시한다. 한 센서의 결측 시점에도 다른 센서의 피크와 축 범위를 보존한다.
+- 빈 파일이나 읽기 실패 뒤에도 마지막으로 열린 로그의 파일명, 그래프, 스텝 통계를 함께 유지한다. 오류창에는 열려고 한 파일명을 표시한다.
+- 다른 날짜의 로그를 열면 양쪽 시간 입력 범위를 새로 설정하고 첫 샘플부터 마지막 샘플까지 표시한다. 밀리초 단위의 경계도 포함한다.
+- 기존 v3.13을 v3.13.0에 해당하는 기준으로 삼아 이번 버그 수정부터 세 자리 버전을 적용한다.
 
 ### v3.13 — 2026-11-26
 

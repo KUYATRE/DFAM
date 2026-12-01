@@ -50,6 +50,7 @@ class FluentNavigationTests(unittest.TestCase):
 
     def test_window_title_build_name_and_release_notes_use_same_version(self):
         repo = Path(__file__).resolve().parents[1]
+        self.assertRegex(APP_VERSION, r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$")
         self.assertEqual(self.window.windowTitle(), f"Log Plotter {APP_VERSION}")
         self.assertIn(f"name='LogPlotter_v{APP_VERSION}'", (repo / "CsvPlotApp.spec").read_text(encoding="utf-8"))
         release = (repo / "RELEASES.md").read_text(encoding="utf-8")

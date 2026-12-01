@@ -3459,31 +3459,31 @@ class CsvPlotPanel(QWidget):
 
     def load_csv(self, path: str | Path):
         path = Path(path)
-        self.btn_step_stats.setEnabled(False)
-        self.csv_path = path
-        self._mode = "single"
-        for a in self._areas:
-            a.compare_active = False
-            a.compare_full_xmin = None
-            a.compare_full_xmax = None
-        self.title.setText(f"Selected CSV: {path.name}")
-
         try:
-            df, used_encoding = self.read_csv_with_fallback(path)
+            df, _ = self.read_csv_with_fallback(path)
             if df.empty:
                 raise ValueError("CSV file is empty")
+            df = self._normalize_columns(df)
+            if df.columns.has_duplicates:
+                raise ValueError("Column names are duplicated after normalization.")
         except Exception as e:
             QMessageBox.critical(
                 self,
                 "CSV file load aborted",
-                "Could not read the file.\n\n"
+                f"Could not open {path.name}.\n\n"
                 "Tried UTF-8, UTF-8-SIG, CP949, and EUC-KR.\n\n"
                 f"{e}"
             )
             return
 
-        df = self._normalize_columns(df)
+        self.csv_path = path
         self.df = df
+        self._mode = "single"
+        for area in self._areas:
+            area.compare_active = False
+            area.compare_full_xmin = None
+            area.compare_full_xmax = None
+        self.title.setText(f"Selected CSV: {path.name}")
         self._detect_step_columns()
         self.btn_step_stats.setEnabled(self._step_no_col is not None)
 
@@ -3501,13 +3501,6 @@ class CsvPlotPanel(QWidget):
             self.x_is_datetime = True
             df["_x"] = x_dt
             self._min_zoom_span = 2000.0
-
-            x_valid = df["_x"].dropna()
-            if not x_valid.empty:
-                xmin = pd.Timestamp(x_valid.min())
-                xmax = pd.Timestamp(x_valid.max())
-                self._full_x_min_dt = QDateTime.fromString(xmin.strftime("%Y-%m-%d %H:%M:%S"), "yyyy-MM-dd HH:mm:ss")
-                self._full_x_max_dt = QDateTime.fromString(xmax.strftime("%Y-%m-%d %H:%M:%S"), "yyyy-MM-dd HH:mm:ss")
 
             self._setup_x_range_datetime(df["_x"])
             self.range_stack.setCurrentWidget(self.dt_widget)
@@ -3587,22 +3580,13 @@ class CsvPlotPanel(QWidget):
         self.plot()
 
     def _setup_x_range_datetime(self, x_dt: pd.Series):
-        x_valid = x_dt.dropna()
-        if x_valid.empty:
-            now = QDateTime.currentDateTime()
-            self.dt_start.setDateTime(now)
-            self.dt_end.setDateTime(now)
-            return
-        xmin = x_valid.min()
-        xmax = x_valid.max()
-        qmin = QDateTime.fromString(xmin.strftime("%Y-%m-%d %H:%M:%S"), "yyyy-MM-dd HH:mm:ss")
-        qmax = QDateTime.fromString(xmax.strftime("%Y-%m-%d %H:%M:%S"), "yyyy-MM-dd HH:mm:ss")
+        qmin = QDateTime(x_dt.min().floor("ms").to_pydatetime())
+        qmax = QDateTime(x_dt.max().ceil("ms").to_pydatetime())
+        self._full_x_min_dt, self._full_x_max_dt = qmin, qmax
+        self.dt_start.setDateTimeRange(qmin, qmax)
+        self.dt_end.setDateTimeRange(qmin, qmax)
         self.dt_start.setDateTime(qmin)
         self.dt_end.setDateTime(qmax)
-        self.dt_start.setMinimumDateTime(qmin)
-        self.dt_start.setMaximumDateTime(qmax)
-        self.dt_end.setMinimumDateTime(qmin)
-        self.dt_end.setMaximumDateTime(qmax)
 
         self._refresh_x_range_buttons()
 
@@ -3803,14 +3787,8 @@ class CsvPlotPanel(QWidget):
         dlg = XRangeDialog(is_datetime=self.x_is_datetime, parent=self)
 
         if self.x_is_datetime:
-            x_valid = self.df["_x"].dropna()
-            if x_valid.empty:
-                return
-            xmin = pd.Timestamp(x_valid.min())
-            xmax = pd.Timestamp(x_valid.max())
-            qmin = QDateTime.fromString(xmin.strftime("%Y-%m-%d %H:%M:%S"), "yyyy-MM-dd HH:mm:ss")
-            qmax = QDateTime.fromString(xmax.strftime("%Y-%m-%d %H:%M:%S"), "yyyy-MM-dd HH:mm:ss")
-            dlg.set_dt_values(qmin, qmax, self.dt_start.dateTime(), self.dt_end.dateTime())
+            dlg.set_dt_values(self._full_x_min_dt, self._full_x_max_dt,
+                              self.dt_start.dateTime(), self.dt_end.dateTime())
         else:
             x_valid = pd.to_numeric(self.df["_x"], errors="coerce").dropna()
             if x_valid.empty:
@@ -3926,13 +3904,6 @@ class CsvPlotPanel(QWidget):
         area.update_reference_lines()
         self.plot()
 
-    @staticmethod
-    def _finite_minmax(series: pd.Series) -> tuple[float | None, float | None]:
-        s = pd.to_numeric(series, errors="coerce").dropna()
-        if s.empty:
-            return None, None
-        return float(s.min()), float(s.max())
-
     def plot(self):
         if self.df is None or self.csv_path is None:
             return
@@ -4006,13 +3977,6 @@ class CsvPlotPanel(QWidget):
             if not left_cols and not right_cols:
                 continue
 
-            sub_cols = ["_x"] + left_cols + right_cols
-            sub_cols = list(dict.fromkeys(sub_cols))
-            dfa = df.loc[:, sub_cols].copy()
-            dfa = dfa.dropna(subset=["_x"] + left_cols + right_cols, how="any")
-            if dfa.empty:
-                continue
-
             chart = area.chart
             chart.setTitle("")
             chart.legend().setVisible(True)
@@ -4059,75 +4023,35 @@ class CsvPlotPanel(QWidget):
                         used_colors.add(c)
                         return QColor(c)
 
-            left_min, left_max = None, None
-            for c in left_cols:
-                s = QLineSeries()
-                s.setName(f"L:{c}")
-                pen = s.pen()
-                pen.setWidthF(1.6)
-                pen.setColor(pick_color())
-                s.setPen(pen)
-
-                for x, y in zip(dfa["_x"], dfa[c]):
-                    if self.x_is_datetime:
-                        ms = int(pd.Timestamp(x).to_pydatetime().timestamp() * 1000)
-                        s.append(ms, float(y))
-                    else:
-                        s.append(float(x), float(y))
-
-                chart.addSeries(s)
-                if area.axis_x_dt is not None:
-                    s.attachAxis(area.axis_x_dt)
-                if area.axis_x_num is not None:
-                    s.attachAxis(area.axis_x_num)
-                s.attachAxis(ax_l)
-                area.left_series.append(s)
-
-                mn, mx = self._finite_minmax(dfa[c])
-                if mn is not None:
-                    left_min = mn if left_min is None else min(left_min, mn)
-                    left_max = mx if left_max is None else max(left_max, mx)
-
-            right_min, right_max = None, None
-            for c in right_cols:
-                s = QLineSeries()
-                s.setName(f"R:{c}")
-                pen = s.pen()
-                pen.setWidthF(1.6)
-                pen.setColor(pick_color())
-                s.setPen(pen)
-
-                for x, y in zip(dfa["_x"], dfa[c]):
-                    if self.x_is_datetime:
-                        ms = int(pd.Timestamp(x).to_pydatetime().timestamp() * 1000)
-                        s.append(ms, float(y))
-                    else:
-                        s.append(float(x), float(y))
-
-                chart.addSeries(s)
-                if area.axis_x_dt is not None:
-                    s.attachAxis(area.axis_x_dt)
-                if area.axis_x_num is not None:
-                    s.attachAxis(area.axis_x_num)
-                s.attachAxis(ax_r)
-                area.right_series.append(s)
-
-                mn, mx = self._finite_minmax(dfa[c])
-                if mn is not None:
-                    right_min = mn if right_min is None else min(right_min, mn)
-                    right_max = mx if right_max is None else max(right_max, mx)
-
-            if left_min is not None and left_max is not None:
-                if left_min == left_max:
-                    left_max = left_min + 1.0
-                ax_l.setRange(left_min, left_max)
-                ax_l.applyNiceNumbers()
-
-            if right_min is not None and right_max is not None:
-                if right_min == right_max:
-                    right_max = right_min + 1.0
-                ax_r.setRange(right_min, right_max)
-                ax_r.applyNiceNumbers()
+            for side, columns, axis, series_list in (
+                ("L", left_cols, ax_l, area.left_series),
+                ("R", right_cols, ax_r, area.right_series),
+            ):
+                bounds = []
+                for column in columns:
+                    samples = df[column].dropna()
+                    samples = samples.loc[~samples.isin([float("inf"), float("-inf")])]
+                    if samples.empty:
+                        continue
+                    series = QLineSeries()
+                    series.setName(f"{side}:{column}")
+                    pen = series.pen()
+                    pen.setWidthF(1.6)
+                    pen.setColor(pick_color())
+                    series.setPen(pen)
+                    for x, y in zip(df.loc[samples.index, "_x"], samples):
+                        if self.x_is_datetime:
+                            x = int(pd.Timestamp(x).to_pydatetime().timestamp() * 1000)
+                        series.append(float(x), float(y))
+                    chart.addSeries(series)
+                    series.attachAxis(ax_x)
+                    series.attachAxis(axis)
+                    series_list.append(series)
+                    bounds.extend((float(samples.min()), float(samples.max())))
+                if bounds:
+                    low, high = min(bounds), max(bounds)
+                    axis.setRange(low, high if high > low else low + 1.0)
+                    axis.applyNiceNumbers()
 
             if self.left_scale_mode.currentText() == "Manual":
                 ymin = float(self.left_ymin.value())
