@@ -9,6 +9,7 @@ from ui_theme import apply_chrome_input_styles, apply_shadow
 from step_statistics import calculate_step_statistics, StepStatisticsDialog
 from reference_comparison import ReferenceComparisonDialog
 from gas_usage_dialog import GasUsageDialog
+from latest_tube_logs import LatestTubeDialog, parse_log_filename
 
 from PySide6.QtGui import (
     QIcon, QAction, QPainter, QColor, QPen, QCursor, QBrush, QPainterPath
@@ -41,7 +42,7 @@ from qfluentwidgets import (FluentWindow, FluentIcon as FIF, NavigationItemPosit
     PushButton as QPushButton, PrimaryPushButton, LineEdit as QLineEdit,
     CheckBox as QCheckBox, TableWidget as QTableWidget, TreeView as QTreeView,
     ListWidget as QListWidget, TableView, DateTimeEdit as QDateTimeEdit, DoubleSpinBox as QDoubleSpinBox,
-    TitleLabel, CaptionLabel, CardWidget, TransparentToolButton, DropDownToolButton, RoundMenu)
+    TitleLabel, CaptionLabel, CardWidget, TransparentToolButton, DropDownToolButton, DropDownPushButton, RoundMenu)
 from fluent_ui import FluentLineEdit as QLineEdit
 from fluent_ui import (FluentComboBox as QComboBox, FluentDateEdit as QDateEdit,
     APP_VERSION, configure_fluent, app_stylesheet, SettingsPage)
@@ -65,17 +66,6 @@ except Exception:
 
 NONE_ITEM = "(None)"
 DEFAULT_PROC_LOG_DIR = r"C:\hmi\System\ProcLog"
-
-
-@dataclass(frozen=True)
-class LogMeta:
-    path: Path
-    tube: str
-    recipe: str
-    job_id: str
-    date_str: str   # YYYYMMDD
-    time_str: str   # HHMMSS or HHMM
-    dt: pd.Timestamp | None
 
 
 DATE_RE8 = re.compile(r"^\d{8}$")
@@ -251,41 +241,6 @@ class MenuSelectButton(QComboBox):
 
 def build_app_stylesheet() -> str:
     return app_stylesheet()
-
-
-def parse_log_filename(p: Path) -> LogMeta | None:
-    """
-    (튜브)_(레시피명)_(jobID)_(날짜)_(시간).csv
-    레시피명은 '_' 포함 가능하므로 뒤에서부터 파싱한다.
-    """
-    if p.suffix.lower() != ".csv":
-        return None
-
-    parts = p.stem.split("_")
-    if len(parts) < 5:
-        return None
-
-    date_str = parts[-2]
-    time_str = parts[-1]
-    job_id = parts[-3]
-    tube = parts[0]
-    recipe = "_".join(parts[1:-3]).strip()
-
-    if not DATE_RE8.match(date_str):
-        return None
-    if not TIME_RE4_6.match(time_str):
-        return None
-
-    dt = None
-    try:
-        fmt = "%Y%m%d%H%M" if len(time_str) == 4 else "%Y%m%d%H%M%S"
-        dt = pd.to_datetime(date_str + time_str, format=fmt, errors="coerce")
-        if pd.isna(dt):
-            dt = None
-    except Exception:
-        dt = None
-
-    return LogMeta(path=p, tube=tube, recipe=recipe, job_id=job_id, date_str=date_str, time_str=time_str, dt=dt)
 
 
 def scan_logs(root_dir: Path) -> pd.DataFrame:
@@ -1372,12 +1327,15 @@ class PlotArea:
         self.menu = RoundMenu(parent=self.btn_menu)
         self.act_left_cols = QAction("Main Y components", self.menu)
         self.act_right_cols = QAction("Sub Y components", self.menu)
-        self.act_compare = QAction("Compare", self.menu)
+        self.act_compare = QAction("Compare selected logs", self.menu)
+        self.act_latest = QAction("Compare latest logs by tube", self.menu)
 
         self.menu.addAction(self.act_left_cols)
         self.menu.addAction(self.act_right_cols)
         self.menu.addSeparator()
         self.menu.addAction(self.act_compare)
+        self.menu.addAction(self.act_latest)
+        self.act_latest.triggered.connect(lambda: self.parent_panel.latestCompareRequested.emit(self))
 
         self.act_left_cols.triggered.connect(
             lambda: self.parent_panel._open_y_columns_dialog(side="left", area=self)
@@ -2400,6 +2358,7 @@ class TreeFilterProxyModel(QSortFilterProxyModel):
 # =========================================================
 class CsvPlotPanel(QWidget):
     compareRequested = Signal(object)
+    latestCompareRequested = Signal(object)
     historyRequested = Signal(object)
     exportRequested = Signal(object)
 
@@ -2484,9 +2443,15 @@ class CsvPlotPanel(QWidget):
         root.addWidget(self.title)
         title_row.addStretch()
 
-        self.btn_compare = QPushButton("Compare various logs")
-        self.btn_compare.setEnabled(True)
-        self.btn_compare.setVisible(False)
+        self.btn_compare = DropDownPushButton("Compare")
+        menu = RoundMenu(parent=self.btn_compare)
+        self.compare_selected_action = QAction("Compare selected logs", menu)
+        self.compare_latest_action = QAction("Compare latest logs by tube", menu)
+        self.compare_selected_action.triggered.connect(lambda: self.compareRequested.emit(None))
+        self.compare_latest_action.triggered.connect(lambda: self.latestCompareRequested.emit(None))
+        menu.addAction(self.compare_selected_action)
+        menu.addAction(self.compare_latest_action)
+        self.btn_compare.setMenu(menu)
         title_row.addWidget(self.btn_compare, 0)
 
         self.btn_history = QPushButton("History")
@@ -2970,7 +2935,7 @@ class CsvPlotPanel(QWidget):
 
         return sorted(common) if common else []
 
-    def compare_files(self, paths: list[Path], target_area: PlotArea | None = None):
+    def compare_files(self, paths: list[Path], target_area: PlotArea | None = None, *, tube_labels=None):
         if not paths:
             return
 
@@ -3029,7 +2994,7 @@ class CsvPlotPanel(QWidget):
         global_xmin, global_xmax = None, None
         global_ymin, global_ymax = None, None
 
-        plotted_any = False
+        plotted_files = set()
         step_names: set[str] = set()
 
         for p in paths:
@@ -3107,7 +3072,7 @@ class CsvPlotPanel(QWidget):
 
                 s = QLineSeries()
                 step_tag = f" | Step={step_txt}" if step_txt else ""
-                short_name = self._short_compare_label_from_filename(p.name)
+                short_name = tube_labels[p] if tube_labels else self._short_compare_label_from_filename(p.name)
                 s.setName(f"{short_name}{step_tag} | {yc}")
 
                 pen = s.pen()
@@ -3123,9 +3088,9 @@ class CsvPlotPanel(QWidget):
                 s.attachAxis(ax_l)
                 area.left_series.append(s)
 
-                plotted_any = True
+                plotted_files.add(p)
 
-        if not plotted_any or global_xmin is None:
+        if not plotted_files or global_xmin is None:
             QMessageBox.information(self, "Compare", "No data to compare")
             return
 
@@ -3150,7 +3115,7 @@ class CsvPlotPanel(QWidget):
             + step_name_tag
         )
         self.status.setText(
-            f"Compare: files={len(paths)} | Step={step_txt or 'ALL'} | Y={', '.join(y_cols)}"
+            f"Compare: plotted {len(plotted_files)}/{len(paths)} files | Step={step_txt or 'ALL'} | Y={', '.join(y_cols)}"
         )
         area.view._layout_bands()
 
@@ -4250,7 +4215,7 @@ class MainWindow(FluentWindow):
         self.plot_panel.exportRequested.connect(self.on_export_requested)
         self.plot_panel.setMinimumWidth(0)
         self.plot_panel.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
-        self.plot_panel.btn_compare.clicked.connect(self.on_compare_selected)
+        self.plot_panel.latestCompareRequested.connect(self.on_latest_compare_requested)
         self.plot_panel.compareRequested.connect(self.on_compare_requested)
         splitter.addWidget(self.plot_panel)
 
@@ -4411,16 +4376,15 @@ class MainWindow(FluentWindow):
         else:
             QMessageBox.information(self, "Compare", "Please select CSV files from tree view.")
 
-    def on_compare_selected(self):
-        idxs = self.tree.selectionModel().selectedRows()
-        paths = []
-        for idx in idxs:
-            src_idx = self.proxy_model.mapToSource(idx)
-            p = Path(self.model.filePath(src_idx))
-            if p.is_file() and p.suffix.lower() == ".csv":
-                paths.append(p)
-        if paths:
-            self.plot_panel.compare_files(paths)
+    def on_latest_compare_requested(self, area):
+        dialog = LatestTubeDialog(self.root_dir, self,
+                                  excluded=(self.history_dir, self.alarm_dir, self.proc_log_dir))
+        try:
+            if dialog.exec() == QDialog.Accepted:
+                labels = dialog.selected_runs()
+                self.plot_panel.compare_files(list(labels), target_area=area, tube_labels=labels)
+        finally:
+            dialog.deleteLater()
 
     def on_tree_double_clicked(self, index):
         src_index = self.proxy_model.mapToSource(index)
