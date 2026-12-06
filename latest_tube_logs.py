@@ -9,8 +9,9 @@ from threading import Event
 from PySide6.QtCore import QObject, QRunnable, Qt, QThreadPool, Signal, Slot
 from PySide6.QtWidgets import (
     QAbstractItemView, QComboBox, QDialog, QDialogButtonBox, QFormLayout,
-    QHeaderView, QLabel, QTableWidget, QTableWidgetItem, QVBoxLayout,
+    QHeaderView, QLabel, QTableWidgetItem, QVBoxLayout,
 )
+from qfluentwidgets import ListView, TableWidget
 
 
 @dataclass(frozen=True)
@@ -112,10 +113,13 @@ class LatestTubeDialog(QDialog):
         self.checked = set()
         self.choices = {}
         self.recipe = QComboBox()
+        self.recipe.setView(ListView(self.recipe))
         self.recipe.addItem("All recipes")
         self.recipe.setEnabled(False)
         self.recipe.currentIndexChanged.connect(self.show_runs)
-        self.table = QTableWidget(0, 4)
+        self.table = TableWidget()
+        self.table.setWordWrap(False)
+        self.table.setColumnCount(4)
         self.table.setHorizontalHeaderLabels(["Tube folder", "Recipe", "Run time", "Log file (latest 5)"])
         self.table.verticalHeader().hide()
         self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
@@ -174,6 +178,7 @@ class LatestTubeDialog(QDialog):
                 self.table.setItem(row, 3, QTableWidgetItem(message))
                 continue
             picker = QComboBox()
+            picker.setView(ListView(picker))
             for run in runs:
                 picker.addItem(run.path.name, run)
                 picker.setItemData(picker.count() - 1, str(run.path), Qt.ToolTipRole)

@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import QSettings, QTimer, Qt
+from PySide6.QtCore import QPoint, QSettings, QTimer, Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 from latest_tube_logs import LatestTubeDialog, scan_latest_runs
@@ -71,7 +71,10 @@ class LatestTubeTests(unittest.TestCase):
         def select(dialog):
             self.assertFalse(dialog.compare.isEnabled())
             for row in range(2):
-                dialog.table.item(row, 0).setCheckState(Qt.Checked)
+                cell = dialog.table.visualItemRect(dialog.table.item(row, 0))
+                QTest.mouseClick(dialog.table.viewport(), Qt.LeftButton,
+                                 pos=QPoint(cell.left() + 24, cell.center().y()))
+                self.assertEqual(dialog.table.item(row, 0).checkState(), Qt.Checked)
             dialog.recipe.setCurrentText("R2")
             self.assertFalse(dialog.compare.isEnabled())
             self.assertEqual(dialog.table.item(1, 3).text(), "No run for this recipe")

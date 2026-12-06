@@ -15,10 +15,9 @@ from PySide6.QtCore import (
 from PySide6.QtGui import QColor, QPainter, QPen, QPolygonF
 from PySide6.QtWidgets import (
     QAbstractItemView, QDialog, QFileDialog, QHBoxLayout, QHeaderView, QLabel,
-    QDialogButtonBox, QFormLayout, QMessageBox, QSplitter, QSpinBox, QStyledItemDelegate,
-    QTableView, QVBoxLayout,
+    QDialogButtonBox, QFormLayout, QMessageBox, QSplitter, QSpinBox, QStyleOptionViewItem, QVBoxLayout,
 )
-from qfluentwidgets import CheckBox, PushButton, SubtitleLabel
+from qfluentwidgets import CheckBox, PushButton, SubtitleLabel, TableItemDelegate, TableView
 
 from boat_history import RunIndex, load_boat_history
 from fluent_ui import FluentComboBox, FluentDateEdit
@@ -180,6 +179,8 @@ class TimelineModel(QAbstractTableModel):
     def headerData(self, section, orientation, role):
         if orientation == Qt.Vertical and role == Qt.DisplayRole:
             return f"  {self.lanes[section][0]}  "
+        if orientation == Qt.Horizontal and role == Qt.DisplayRole:
+            return ""  # TimeAxis draws the tick labels.
         return super().headerData(section, orientation, role)
 
     def data(self, index, role):
@@ -211,15 +212,17 @@ class TimelineModel(QAbstractTableModel):
 class TimeAxis(QHeaderView):
     def paintSection(self, painter, rect, index):
         painter.save()
-        painter.fillRect(rect, QColor("#eaf0f7"))
-        painter.setPen(QColor("#394d63"))
+        super().paintSection(painter, rect, index)
+        painter.restore()
+        painter.save()
+        painter.setPen(QColor("#606060"))
         for fraction, label in self.model().ticks(rect.width()):
             x = rect.x() + round(fraction * rect.width())
             painter.drawText(x + 4, rect.center().y() + 5, label)
         painter.restore()
 
 
-class RunBars(QStyledItemDelegate):
+class RunBars(TableItemDelegate):
     chosen = Signal(int)
 
     def __init__(self, view):
@@ -294,10 +297,12 @@ class RunBars(QStyledItemDelegate):
         return f"A{run.streak}" if run.streak > 1 else run.kind[0]
 
     def paint(self, painter, option, index):
+        # Paint the same row background and hover state as the other Fluent tables.
+        # The delegate adjusts its option margins; keep the original rectangle for hit testing.
+        super().paint(painter, QStyleOptionViewItem(option), index)
         rect = option.rect
         painter.save()
         painter.setClipRect(rect)
-        painter.fillRect(rect, QColor("#f4f7fb" if index.row() % 2 else "white"))
         painter.setPen(QColor("#dce4ed"))
         for fraction, _ in index.model().ticks(rect.width()):
             x = rect.x() + round(fraction * rect.width())
@@ -531,19 +536,19 @@ class BoatTimelineDialog(QDialog):
         layout.addWidget(self.gap_legend)
 
         split = QSplitter(Qt.Vertical)
-        self.timeline = QTableView(self)
+        self.timeline = TableView(self)
         self.timeline.setHorizontalHeader(TimeAxis(Qt.Horizontal, self.timeline))
         self.timeline_model = TimelineModel(self.timeline)
         self.timeline.setModel(self.timeline_model)
         self.timeline.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
-        self.timeline.verticalHeader().setDefaultSectionSize(30)
         self.timeline.setSelectionMode(QAbstractItemView.NoSelection)
         self.timeline.setHorizontalScrollMode(QAbstractItemView.ScrollPerPixel)
         self.timeline.setShowGrid(False)
         bars = RunBars(self.timeline)
         self.timeline.setItemDelegate(bars)
         split.addWidget(self.timeline)
-        self.table = QTableView()
+        self.table = TableView()
+        self.table.setWordWrap(False)
         self.details = RunsModel(self.table)
         self.table.setModel(self.details)
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
@@ -555,7 +560,7 @@ class BoatTimelineDialog(QDialog):
         for column, example in enumerate(("Boat 000000", "RPCVD01-06", "R_REWORK[99]", "연속 Abort",
                                           "2026-12-31 23:59:59", "2026-12-31 23:59:59", "Recipe Name 0000",
                                           "Job 000000", "09~99", "Boat Run Cnt")):
-            self.table.setColumnWidth(column, metrics.horizontalAdvance(example) + 22)
+            self.table.setColumnWidth(column, metrics.horizontalAdvance(example) + 40)
         bars.chosen.connect(self.table.selectRow)
         split.addWidget(self.table)
         split.setSizes([400, 200])

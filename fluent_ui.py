@@ -10,7 +10,7 @@ from qfluentwidgets import (
     CalendarPicker, ScrollArea, FluentStyleSheet, setTheme, setThemeColor, setFontFamilies, Theme,
 )
 
-APP_VERSION = "3.17.0"
+APP_VERSION = "3.17.1"
 
 
 def configure_fluent(app):
@@ -42,6 +42,18 @@ def app_stylesheet():
             border: 1px solid #d4d4d4; border-radius: 4px; padding: 7px 22px; }
         QDialogButtonBox QPushButton:default { background: #0067c0; color: white; }
         QScrollArea { border: none; background: transparent; }
+        /* Qt-owned scrollbars, e.g. the expandable text in a message box. */
+        QScrollBar { background: transparent; border: none; }
+        QScrollBar:vertical { width: 12px; }
+        QScrollBar:horizontal { height: 12px; }
+        QScrollBar:hover { background: rgba(252, 252, 252, 217); border-radius: 6px; }
+        QScrollBar::handle { background: rgba(0, 0, 0, 114); border-radius: 2px; }
+        QScrollBar::handle:vertical { min-height: 24px; margin: 0 4px 0 5px; }
+        QScrollBar::handle:horizontal { min-width: 24px; margin: 5px 0 4px 0; }
+        QScrollBar::handle:vertical:hover { margin: 0 3px; border-radius: 3px; }
+        QScrollBar::handle:horizontal:hover { margin: 3px 0; border-radius: 3px; }
+        QScrollBar::add-line, QScrollBar::sub-line { height: 0; width: 0; }
+        QScrollBar::add-page, QScrollBar::sub-page { background: transparent; }
     """
 
 

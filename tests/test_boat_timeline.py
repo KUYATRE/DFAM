@@ -16,6 +16,7 @@ from PySide6.QtWidgets import QApplication
 
 from boat_history import BoatGap, RunIndex, load_boat_history
 from boat_timeline import BoatTimelineDialog, PHASES, RunBars, gap_segments, standard_times
+from step_statistics import StepStatisticsDialog
 
 
 HEADER = "JobID,BoatID,BoatRCount,RecipeName,Step,RunTime,CycleTime,StartTime,EndTime,Status\n"
@@ -100,6 +101,30 @@ class BoatHistoryTests(unittest.TestCase):
         dialog.boat.setCurrentText("33")
         self.assertEqual(dialog.details.rowCount(), 0)
         self.assertEqual(dialog.timeline_model.rowCount(), 0)
+
+    def test_timeline_and_details_scroll_like_step_statistics(self):
+        self.write("TUBE03", "TUBE03_261127.csv", "".join(
+            f"{i},{1000+i},1,R,1,,,2026-11-27 05:00:00,2026-11-27 06:00:00,NORMAL\n"
+            for i in range(80)))
+        reference = StepStatisticsDialog._table()
+        self.addCleanup(reference.deleteLater)
+        dialog = BoatTimelineDialog(self.root)
+        self.addCleanup(self.close_dialog, dialog)
+        dialog.show()
+        self.wait_loaded(dialog)
+        dialog.scale.setCurrentIndex(2)
+        self.app.processEvents()
+        for view in (dialog.timeline, dialog.table):
+            self.assertEqual(view.verticalHeader().defaultSectionSize(), reference.verticalHeader().defaultSectionSize())
+            self.assertEqual(view.alternatingRowColors(), reference.alternatingRowColors())
+            for bar, native in ((view.scrollDelagate.hScrollBar, view.horizontalScrollBar()),
+                                (view.scrollDelagate.vScrollBar, view.verticalScrollBar())):
+                self.assertIs(type(bar), type(reference.scrollDelagate.vScrollBar))
+                self.assertTrue(bar.isVisible())
+                target = min(33, bar.maximum())
+                self.assertGreater(target, 0)
+                bar.setValue(target, useAni=False)
+                self.assertEqual(native.value(), target)
 
     def test_reset_uses_next_run_of_same_boat_and_gaps_skip_overlaps(self):
         first = load_boat_history(self.root)[0][0]
