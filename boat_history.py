@@ -91,6 +91,7 @@ class RunIndex:
         self.latest_ends = []
         self.tubes = set()
         self.boats = set()
+        self.first_runs = set()
         self.reset_after = set()
         self.gaps = defaultdict(list)
         previous = {}
@@ -103,8 +104,13 @@ class RunIndex:
             self.boats.add(run.boat)
             prior = previous.get(run.boat)
             count = run.count_number
-            if prior and count is not None and prior[1] is not None and count < prior[1]:
+            reset = prior is not None and count is not None and prior[1] is not None and count < prior[1]
+            if reset:
                 self.reset_after.add(prior[0])
+            if prior is None or reset:
+                # Abort retains the completed-run count. A first failed attempt can therefore be 0.
+                if count == 0 or (count == 1 and run.kind in ("NORMAL", "REWORK")):
+                    self.first_runs.add(run)
             previous[run.boat] = run, count
             # Overlapping log entries still describe an occupied boat until the last one ends.
             occupant = occupied_until.get(run.boat)

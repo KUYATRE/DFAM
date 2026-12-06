@@ -9,14 +9,14 @@ from pathlib import Path
 from threading import Event
 
 from PySide6.QtCore import (
-    QAbstractTableModel, QDate, QModelIndex, QObject, QPointF, QRectF, QRunnable, QSettings, Qt,
+    QAbstractTableModel, QDate, QEvent, QModelIndex, QObject, QPointF, QRect, QRectF, QRunnable, QSettings, Qt,
     QSignalBlocker, QThreadPool, Signal, Slot,
 )
 from PySide6.QtGui import QColor, QPainter, QPen, QPolygonF
 from PySide6.QtWidgets import (
     QAbstractItemView, QDialog, QFileDialog, QHBoxLayout, QHeaderView, QLabel,
     QDialogButtonBox, QFormLayout, QMessageBox, QSplitter, QSpinBox, QStyledItemDelegate,
-    QTableView, QToolTip, QVBoxLayout,
+    QTableView, QVBoxLayout,
 )
 from qfluentwidgets import CheckBox, PushButton, SubtitleLabel
 
@@ -142,7 +142,7 @@ class TimelineModel(QAbstractTableModel):
         self.start = datetime.combine(datetime.today(), time.min)
         self.end = self.start + timedelta(days=1)
 
-    def set_runs(self, runs, start, end, *, by_tube, gaps, reset_after, seconds):
+    def set_runs(self, runs, start, end, *, by_tube, gaps, first_runs, reset_after, seconds):
         # Parallel intervals on the same boat or tube remain individually selectable.
         groups = defaultdict(list)
         for index, run in enumerate(runs):
@@ -160,6 +160,7 @@ class TimelineModel(QAbstractTableModel):
         self.beginResetModel()
         self.start, self.end = start, end
         self.by_tube, self.seconds, self.reset_after = by_tube, seconds, reset_after
+        self.first_runs = first_runs
         self.lanes = []
         self.lane_gaps = []
         for name in sorted(groups, key=lambda v: (len(v), v)):
@@ -208,6 +209,27 @@ class TimeAxis(QHeaderView):
 
 class RunBars(QStyledItemDelegate):
     chosen = Signal(int)
+
+    def __init__(self, view):
+        super().__init__(view)
+        self.view = view
+        self.viewport = view.viewport()
+        self.hovered_run = None
+        self.hover_rect = QRect()
+        self.tip = QLabel(view.window())
+        self.tip.setAttribute(Qt.WA_TransparentForMouseEvents)
+        self.tip.setTextFormat(Qt.RichText)
+        self.tip.setWordWrap(True)
+        self.tip.setStyleSheet(
+            "QLabel { background-color: rgba(16, 19, 24, 232); color: white;"
+            " border: 1px solid rgba(255, 255, 255, 65); border-radius: 8px; padding: 8px 12px; }")
+        self.tip.hide()
+        view.setMouseTracking(True)
+        self.viewport.installEventFilter(self)
+        view.model().modelAboutToBeReset.connect(self.clear_hover)
+        view.horizontalScrollBar().valueChanged.connect(self.clear_hover)
+        view.verticalScrollBar().valueChanged.connect(self.clear_hover)
+        view.horizontalHeader().sectionResized.connect(self.clear_hover)
 
     def visible_times(self, model, rect, viewport):
         span = model.end - model.start
@@ -269,15 +291,16 @@ class RunBars(QStyledItemDelegate):
         for _, run, bar in self.bars(index, rect, times):
             color = (ABORT_COLORS[max(1, min(run.streak, 5)) - 1] if run.kind == "ABORT"
                      else COLORS[run.kind])
-            painter.setPen(Qt.NoPen)
-            painter.setBrush(QColor(color))
+            hovered = run is self.hovered_run
+            painter.setPen(QPen(QColor("#172c42"), 2) if hovered else Qt.NoPen)
+            painter.setBrush(QColor(color).lighter(115) if hovered else QColor(color))
             painter.drawRoundedRect(bar, 2, 2)
             label = self.label(run, model.by_tube)
             if bar.width() >= painter.fontMetrics().horizontalAdvance(label) + 4:
                 painter.setPen(Qt.white)
                 painter.drawText(bar, Qt.AlignCenter, label)
             y = bar.top() - 4
-            if run.count_number == 1 and run.start >= model.start:
+            if run in model.first_runs and run.start >= model.start:
                 x = max(rect.left() + 6, bar.left())
                 painter.setPen(Qt.NoPen)
                 painter.setBrush(QColor("#15803d"))
@@ -290,29 +313,76 @@ class RunBars(QStyledItemDelegate):
         painter.restore()
 
     def hit(self, index, rect, point):
-        return next(((n, run) for n, run, bar in self.bars(index, rect) if bar.contains(point)), None)
+        times = self.visible_times(index.model(), rect, QRectF(point, point))
+        return next((entry for entry in self.bars(index, rect, times) if entry[2].contains(point)), None)
 
-    def helpEvent(self, event, view, option, index):
-        hit = self.hit(index, option.rect, event.pos())
+    def clear_hover(self):
+        if self.hovered_run is not None:
+            self.viewport.update(self.hover_rect)
+            self.hovered_run = None
+        self.tip.hide()
+
+    def show_tip(self, lines, point):
+        text = f"<b>{escape(lines[0])}</b><br>" + "<br>".join(map(escape, lines[1:]))
+        panel = self.tip.parentWidget()
+        if self.tip.text() != text or not self.tip.isVisible():
+            self.tip.setMaximumWidth(min(480, panel.width()))
+            self.tip.setText(text)
+            self.tip.adjustSize()
+        origin = self.viewport.mapTo(panel, point)
+        x, y = origin.x() + 14, origin.y() + 16
+        if x + self.tip.width() > panel.width():
+            x = origin.x() - self.tip.width() - 12
+        if y + self.tip.height() > panel.height():
+            y = origin.y() - self.tip.height() - 12
+        self.tip.move(max(0, x), max(0, y))
+        self.tip.show()
+        self.tip.raise_()
+
+    def update_hover(self, point):
+        index = self.view.indexAt(point)
+        if not index.isValid():
+            self.clear_hover()
+            return
+        rect = self.view.visualRect(index)
+        hit = self.hit(index, rect, point)
         if hit:
-            run = hit[1]
+            _, run, bar = hit
+            if self.hovered_run is not run:
+                self.clear_hover()
+                self.hovered_run = run
+                self.hover_rect = bar.toAlignedRect().adjusted(-2, -2, 2, 2)
+                self.viewport.update(self.hover_rect)
             lines = [f"Boat {run.boat} · {run.tube} · Run count {run.count or '—'}", f"{run.status} · {run.recipe}",
                      f"{run.start} ~ {run.end}", f"Job {run.job} · Step {run.step}"]
             if run.streak:
                 lines.append(f"연속 Abort {run.streak}회")
-            QToolTip.showText(event.globalPos(), "<br>".join(map(escape, lines)), view)
-            return True
-        for gap, phase, _, bar in self.gap_bars(index, option.rect):
-            if bar.adjusted(0, -2, 0, 2).contains(event.pos()):
+            self.show_tip(lines, point)
+            return
+        if self.hovered_run is not None:
+            self.clear_hover()
+        times = self.visible_times(index.model(), rect, QRect(point, point))
+        for gap, phase, _, bar in self.gap_bars(index, rect, times):
+            if bar.adjusted(0, -2, 0, 2).contains(point):
                 elapsed = (gap.end - gap.start).total_seconds()
                 standard = sum(index.model().seconds)
                 lines = [f"Boat {gap.previous.boat} · {phase}", f"{gap.start} ~ {gap.end}",
                          f"Run 간격 {duration(elapsed)} · 표준 {duration(standard)}",
                          f"초과 {duration(max(0, elapsed - standard))}"]
-                QToolTip.showText(event.globalPos(), "<br>".join(map(escape, lines)), view)
+                self.show_tip(lines, point)
+                return
+        self.clear_hover()
+
+    def eventFilter(self, watched, event):
+        if watched is self.viewport:
+            if event.type() == QEvent.MouseMove:
+                self.update_hover(event.position().toPoint())
+            elif event.type() in (QEvent.Leave, QEvent.Hide, QEvent.Resize):
+                self.clear_hover()
+            elif event.type() == QEvent.ToolTip:
                 return True
-        QToolTip.hideText()
-        return False
+            return False
+        return super().eventFilter(watched, event)
 
     def editorEvent(self, event, model, option, index):
         if event.type() == event.Type.MouseButtonRelease and event.button() == Qt.LeftButton:
@@ -425,12 +495,12 @@ class BoatTimelineDialog(QDialog):
         self.gap_legend = QLabel("　".join(f'<span style="color:{color}">━</span> {name}'
                                           for name, _, color in PHASES)
                                  + f'　<span style="color:{EXCESS_COLOR}">━</span> 표준 초과')
-        legend.setText(legend.text() + '　<span style="color:#15803d">▶</span> Run count 1'
+        legend.setText(legend.text() + '　<span style="color:#15803d">▶</span> 첫 Run'
                        + '　<span style="color:#cf2039">✕</span> 다음 Run에서 count 초기화')
         layout.addWidget(self.gap_legend)
 
         split = QSplitter(Qt.Vertical)
-        self.timeline = QTableView()
+        self.timeline = QTableView(self)
         self.timeline.setHorizontalHeader(TimeAxis(Qt.Horizontal, self.timeline))
         self.timeline_model = TimelineModel(self.timeline)
         self.timeline.setModel(self.timeline_model)
@@ -566,6 +636,7 @@ class BoatTimelineDialog(QDialog):
         self.details.set_runs(visible)
         self.timeline_model.set_runs(visible, start, max(end, start + timedelta(days=1)),
                                      by_tube=by_tube, gaps=gaps, reset_after=self.index.reset_after,
+                                     first_runs=self.index.first_runs if self.scan is None else (),
                                      seconds=self.seconds)
         self.timing_button.setText(f"표준 시간 설정 · {duration(sum(self.seconds))}")
         self.gap_legend.setVisible(not by_tube)

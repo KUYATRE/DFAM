@@ -123,6 +123,55 @@ class BoatHistoryTests(unittest.TestCase):
         self.assertEqual(gaps, [BoatGap(outer, reset)])
         self.assertEqual(list(index.gaps_between(outer.end, reset.start, boat="33")), [])
 
+    def test_cycle_start_when_abort_repeats_count_or_first_attempt_fails(self):
+        self.write("TUBE01", "cycle.csv",
+                   "1,007,1,R,1,,,2026-11-27 00:00:00,2026-11-27 01:00:00,NORMAL\n"
+                   "2,007,2,R,1,,,2026-11-27 04:00:00,2026-11-27 05:00:00,REWORK\n"
+                   "3,007,0,R,1,,,2026-11-27 06:00:00,2026-11-27 07:00:00,ABORT\n"
+                   "3,007,1,R,1,,,2026-11-27 08:00:00,2026-11-27 09:00:00,REWORK\n"
+                   "4,007,3,R,1,,,2026-11-27 10:00:00,2026-11-27 11:00:00,NORMAL\n"
+                   "5,007,1,R,1,,,2026-11-27 12:00:00,2026-11-27 13:00:00,NORMAL\n")
+        self.write("TUBE02", "retry.csv",
+                   "2,007,1,R,1,,,2026-11-27 02:00:00,2026-11-27 03:00:00,ABORT\n"
+                   "6,008,1,R,1,,,2026-11-27 02:00:00,2026-11-27 03:00:00,ABORT\n")
+        dialog = BoatTimelineDialog(self.root)
+        self.addCleanup(self.close_dialog, dialog)
+        self.wait_loaded(dialog)
+        starts = dialog.index.first_runs
+        self.assertEqual(sorted((r.boat, r.start.hour) for r in starts), [("007", 0), ("007", 6), ("007", 12)])
+        dialog.boat.setCurrentText("007")
+        dialog.tube.setCurrentText("TUBE02")
+        dialog.abort_only.setChecked(True)
+        for mode in ("Boat 기준", "Tube 기준"):
+            dialog.view_mode.setCurrentText(mode)
+            self.assertEqual([r.count for r in dialog.details.runs], ["1"])
+            self.assertNotIn(dialog.details.runs[0], dialog.timeline_model.first_runs)
+
+    def test_hover_follows_run_and_clears_on_exit_and_view_change(self):
+        dialog = BoatTimelineDialog(self.root)
+        self.addCleanup(self.close_dialog, dialog)
+        dialog.show()
+        self.wait_loaded(dialog)
+        dialog.first.setDate(QDate(2026, 11, 27))
+        dialog.scale.setCurrentText("폭 맞춤")
+        bars = dialog.timeline.itemDelegate()
+        viewport = dialog.timeline.viewport()
+        for mode in ("Boat 기준", "Tube 기준"):
+            dialog.view_mode.setCurrentText(mode)
+            self.app.processEvents()  # Settle header and scrollbar geometry before targeting a bar.
+            self.assertIsNone(bars.hovered_run)
+            index = dialog.timeline_model.index(0, 0)
+            entries = list(bars.bars(index, dialog.timeline.visualRect(index)))
+            for _, run, bar in entries[-2:]:
+                QTest.mouseMove(viewport, bar.center().toPoint())
+                self.assertIs(bars.hovered_run, run)
+                self.assertTrue(bars.tip.isVisible())
+                self.assertIn(run.status, bars.tip.text())
+                self.assertIn(str(run.start), bars.tip.text())
+        QCoreApplication.sendEvent(viewport, QEvent(QEvent.Leave))
+        self.assertIsNone(bars.hovered_run)
+        self.assertFalse(bars.tip.isVisible())
+
     def test_phase_lengths_and_threshold_to_the_second(self):
         first, following = load_boat_history(self.root)[0][:2]
         seconds = tuple(n for _, n, _ in PHASES)
