@@ -55,6 +55,12 @@ git worktree add --detach ../DFAM-v2.17 v2.17
 
 ## 변경 이력
 
+### v3.16.0 — 2026-12-06
+
+- Boat 기준 Normal 막대에는 Boat Run count를 표시한다. Count가 1인 Run 시작에는 초록 화살표, 같은 Boat의 다음 Run에서 count가 감소하면 직전 Run 끝에는 빨간 X를 붙인다.
+- 같은 Boat의 종료부터 다음 시작까지를 실제 시간 길이로 연결한다. 기본 표준은 Boat 이동 2분, Main cooling 15분, Automation cooling 5분, Loading 5분 30초이며, 합계 27분 30초를 넘긴 부분은 주황색이다. 각 표준 시간은 분·초 단위로 변경하고 저장할 수 있다.
+- Tube 기준 보기에서는 Tube별 Run에 Boat ID를 표시한다. 막대에 마우스를 올리거나 클릭하면 시작·종료 시각을 확인할 수 있다. 두 보기 모두 폭 맞춤과 시간축 확대를 지원한다.
+
 ### v3.15.0 — 2026-12-06
 
 - 왼쪽 메뉴의 `Boat Timeline`에서 RecipeDailyHistoryLog의 시작·종료 시각을 기준으로 Boat별 운전 구간을 표시한다. 막대를 누르면 해당 운전의 상세 행이 선택된다.

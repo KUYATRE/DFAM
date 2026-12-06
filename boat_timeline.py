@@ -1,5 +1,6 @@
 """Interactive Boat and Abort history in equipment time."""
 
+from bisect import bisect_left, bisect_right
 from collections import defaultdict
 from datetime import datetime, time, timedelta
 from html import escape
@@ -8,13 +9,14 @@ from pathlib import Path
 from threading import Event
 
 from PySide6.QtCore import (
-    QAbstractTableModel, QDate, QModelIndex, QObject, QRectF, QRunnable, Qt,
+    QAbstractTableModel, QDate, QModelIndex, QObject, QPointF, QRectF, QRunnable, QSettings, Qt,
     QSignalBlocker, QThreadPool, Signal, Slot,
 )
-from PySide6.QtGui import QColor, QPainter
+from PySide6.QtGui import QColor, QPainter, QPen, QPolygonF
 from PySide6.QtWidgets import (
     QAbstractItemView, QDialog, QFileDialog, QHBoxLayout, QHeaderView, QLabel,
-    QMessageBox, QSplitter, QStyledItemDelegate, QTableView, QToolTip, QVBoxLayout,
+    QDialogButtonBox, QFormLayout, QMessageBox, QSplitter, QSpinBox, QStyledItemDelegate,
+    QTableView, QToolTip, QVBoxLayout,
 )
 from qfluentwidgets import CheckBox, PushButton, SubtitleLabel
 
@@ -24,11 +26,80 @@ from fluent_ui import FluentComboBox, FluentDateEdit
 
 COLORS = {"NORMAL": "#3976c9", "REWORK": "#a46509", "OTHER": "#687487"}
 ABORT_COLORS = ("#d05051", "#b83239", "#922530", "#741e2a", "#571422")
+PHASES = (
+    ("Boat 이동", 120, "#8795a5"), ("Main cooling", 900, "#73b9e5"),
+    ("Automation cooling", 300, "#43b7a2"), ("Loading", 330, "#ab91d2"),
+)
+EXCESS_COLOR = "#ed6a17"
+TIMING_KEY = "boatTimeline/standardSeconds"
 FIELDS = (
     ("Boat ID", "boat"), ("Tube", "tube"), ("상태", "status"), ("연속 Abort", "streak"),
     ("시작 시각", "start"), ("종료 시각", "end"), ("Recipe", "recipe"), ("Job ID", "job"),
     ("Step", "step"), ("Boat Run Cnt", "count"),
 )
+
+
+def duration(seconds):
+    minutes, seconds = divmod(int(seconds), 60)
+    return f"{minutes}분 {seconds:02d}초"
+
+
+def standard_times(settings):
+    defaults = tuple(seconds for _, seconds, _ in PHASES)
+    try:
+        values = tuple(int(s) for s in settings.value(TIMING_KEY, "", type=str).split(","))
+        if len(values) == len(PHASES) and all(0 <= n <= 59999 for n in values):
+            return values
+    except ValueError:
+        pass
+    return defaults
+
+
+class TimingDialog(QDialog):
+    def __init__(self, seconds, parent):
+        super().__init__(parent)
+        self.setWindowTitle("Boat 표준 시간 설정")
+        form = QFormLayout(self)
+        self.inputs = []
+        for (name, _, _), value in zip(PHASES, seconds):
+            row = QHBoxLayout()
+            minutes, secs = QSpinBox(), QSpinBox()
+            for box, limit, suffix, initial in ((minutes, 999, "분", value // 60),
+                                                (secs, 59, "초", value % 60)):
+                box.setRange(0, limit)
+                box.setSuffix(suffix)
+                box.setValue(initial)
+                row.addWidget(box)
+                box.valueChanged.connect(self.update_total)
+            form.addRow(name, row)
+            self.inputs.append((minutes, secs))
+        self.total = QLabel()
+        form.addRow("합계", self.total)
+        self.update_total()
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        form.addRow(buttons)
+
+    def values(self):
+        return tuple(60 * m.value() + s.value() for m, s in self.inputs)
+
+    def update_total(self):
+        self.total.setText(duration(sum(self.values())))
+
+
+def gap_segments(gap, seconds):
+    """Bound each standard phase by the actual start of the next run."""
+    cursor = gap.start
+    for (name, _, color), length in zip(PHASES, seconds):
+        if cursor >= gap.end:
+            return
+        stop = cursor + min(timedelta(seconds=length), gap.end - cursor)
+        if stop > cursor:
+            yield cursor, stop, name, color
+        cursor = stop
+    if cursor < gap.end:
+        yield cursor, gap.end, "표준 초과", EXCESS_COLOR
 
 
 class RunsModel(QAbstractTableModel):
@@ -71,11 +142,11 @@ class TimelineModel(QAbstractTableModel):
         self.start = datetime.combine(datetime.today(), time.min)
         self.end = self.start + timedelta(days=1)
 
-    def set_runs(self, runs, start, end):
-        # Parallel intervals on the same boat need separate, individually selectable bars.
-        by_boat = defaultdict(list)
+    def set_runs(self, runs, start, end, *, by_tube, gaps, reset_after, seconds):
+        # Parallel intervals on the same boat or tube remain individually selectable.
+        groups = defaultdict(list)
         for index, run in enumerate(runs):
-            tracks = by_boat[run.boat]
+            tracks = groups[run.tube if by_tube else run.boat]
             for track in tracks:
                 if track[-1][1].end <= run.start:
                     break
@@ -83,10 +154,18 @@ class TimelineModel(QAbstractTableModel):
                 track = []
                 tracks.append(track)
             track.append((index, run))
+        for boat in gaps:
+            if boat not in groups:
+                groups[boat].append([])
         self.beginResetModel()
         self.start, self.end = start, end
-        self.lanes = [(boat, track) for boat in sorted(by_boat, key=lambda b: (len(b), b))
-                      for track in by_boat[boat]]
+        self.by_tube, self.seconds, self.reset_after = by_tube, seconds, reset_after
+        self.lanes = []
+        self.lane_gaps = []
+        for name in sorted(groups, key=lambda v: (len(v), v)):
+            for i, track in enumerate(groups[name]):
+                self.lanes.append((name, track))
+                self.lane_gaps.append(gaps.get(name, ()) if i == 0 else ())
         self.endResetModel()
 
     def rowCount(self, parent=QModelIndex()):
@@ -130,13 +209,48 @@ class TimeAxis(QHeaderView):
 class RunBars(QStyledItemDelegate):
     chosen = Signal(int)
 
-    def bars(self, index, rect):
+    def visible_times(self, model, rect, viewport):
+        span = model.end - model.start
+        left = max(0., (viewport.left() - 10 - rect.x()) / max(1, rect.width()))
+        right = min(1., (viewport.right() + 10 - rect.x()) / max(1, rect.width()))
+        return model.start + span * left, model.start + span * right
+
+    def bars(self, index, rect, times=None):
         model = index.model()
-        for number, run in model.lanes[index.row()][1]:
+        track = model.lanes[index.row()][1]
+        if times:
+            first = bisect_left(track, times[0], key=lambda entry: entry[1].end)
+            last = bisect_right(track, times[1], lo=first, key=lambda entry: entry[1].start)
+            track = track[first:last]
+        for number, run in track:
             left = max(0, model.fraction(run.start)) * rect.width()
             right = min(1, model.fraction(run.end)) * rect.width()
-            yield number, run, QRectF(rect.x() + min(left, rect.width() - 2), rect.y() + 5,
-                                      max(2, right - left), rect.height() - 10)
+            yield number, run, QRectF(rect.x() + min(left, rect.width() - 2), rect.y() + 10,
+                                      max(2, right - left), rect.height() - 14)
+
+    def gap_bars(self, index, rect, times=None):
+        model = index.model()
+        gaps = model.lane_gaps[index.row()]
+        if times:
+            first = bisect_left(gaps, times[0], key=lambda gap: gap.end)
+            last = bisect_right(gaps, times[1], lo=first, key=lambda gap: gap.start)
+            gaps = gaps[first:last]
+        for gap in gaps:
+            for start, end, name, color in gap_segments(gap, model.seconds):
+                left = max(0., model.fraction(start))
+                right = min(1., model.fraction(end))
+                if right > left:
+                    bar = QRectF(rect.x() + left * rect.width(), rect.center().y() + 1,
+                                 (right - left) * rect.width(), 5)
+                    yield gap, name, color, bar
+
+    @staticmethod
+    def label(run, by_tube):
+        if by_tube:
+            return run.boat
+        if run.kind == "NORMAL":
+            return run.count or "—"
+        return f"A{run.streak}" if run.streak > 1 else run.kind[0]
 
     def paint(self, painter, option, index):
         rect = option.rect
@@ -147,17 +261,32 @@ class RunBars(QStyledItemDelegate):
         for fraction, _ in index.model().ticks(rect.width()):
             x = rect.x() + round(fraction * rect.width())
             painter.drawLine(x, rect.top(), x, rect.bottom())
+        model = index.model()
+        times = self.visible_times(model, rect, option.widget.viewport().rect())
+        for _, _, color, bar in self.gap_bars(index, rect, times):
+            painter.fillRect(bar, QColor(color))
         painter.setRenderHint(QPainter.Antialiasing)
-        for _, run, bar in self.bars(index, rect):
+        for _, run, bar in self.bars(index, rect, times):
             color = (ABORT_COLORS[max(1, min(run.streak, 5)) - 1] if run.kind == "ABORT"
                      else COLORS[run.kind])
             painter.setPen(Qt.NoPen)
             painter.setBrush(QColor(color))
             painter.drawRoundedRect(bar, 2, 2)
-            label = f"A{run.streak}" if run.streak > 1 else run.kind[0]
+            label = self.label(run, model.by_tube)
             if bar.width() >= painter.fontMetrics().horizontalAdvance(label) + 4:
                 painter.setPen(Qt.white)
                 painter.drawText(bar, Qt.AlignCenter, label)
+            y = bar.top() - 4
+            if run.count_number == 1 and run.start >= model.start:
+                x = max(rect.left() + 6, bar.left())
+                painter.setPen(Qt.NoPen)
+                painter.setBrush(QColor("#15803d"))
+                painter.drawPolygon(QPolygonF([QPointF(x - 6, y - 4), QPointF(x, y), QPointF(x - 6, y + 4)]))
+            if run in model.reset_after and run.end <= model.end:
+                x = min(bar.right() + 3, rect.right() - 3)
+                painter.setPen(QPen(QColor("#cf2039"), 2))
+                painter.drawLine(QPointF(x - 3, y - 3), QPointF(x + 3, y + 3))
+                painter.drawLine(QPointF(x - 3, y + 3), QPointF(x + 3, y - 3))
         painter.restore()
 
     def hit(self, index, rect, point):
@@ -167,12 +296,21 @@ class RunBars(QStyledItemDelegate):
         hit = self.hit(index, option.rect, event.pos())
         if hit:
             run = hit[1]
-            lines = [f"Boat {run.boat} · {run.tube}", f"{run.status} · {run.recipe}",
+            lines = [f"Boat {run.boat} · {run.tube} · Run count {run.count or '—'}", f"{run.status} · {run.recipe}",
                      f"{run.start} ~ {run.end}", f"Job {run.job} · Step {run.step}"]
             if run.streak:
                 lines.append(f"연속 Abort {run.streak}회")
             QToolTip.showText(event.globalPos(), "<br>".join(map(escape, lines)), view)
             return True
+        for gap, phase, _, bar in self.gap_bars(index, option.rect):
+            if bar.adjusted(0, -2, 0, 2).contains(event.pos()):
+                elapsed = (gap.end - gap.start).total_seconds()
+                standard = sum(index.model().seconds)
+                lines = [f"Boat {gap.previous.boat} · {phase}", f"{gap.start} ~ {gap.end}",
+                         f"Run 간격 {duration(elapsed)} · 표준 {duration(standard)}",
+                         f"초과 {duration(max(0, elapsed - standard))}"]
+                QToolTip.showText(event.globalPos(), "<br>".join(map(escape, lines)), view)
+                return True
         QToolTip.hideText()
         return False
 
@@ -221,6 +359,8 @@ class BoatTimelineDialog(QDialog):
         self.issues = []
         self.scan = None
         self.loaded_directory = None
+        self.settings = QSettings("DFAM", "LogPlotter")
+        self.seconds = standard_times(self.settings)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(20, 16, 20, 16)
@@ -262,6 +402,19 @@ class BoatTimelineDialog(QDialog):
         self.issue_button.clicked.connect(self.show_issues)
         info.addWidget(self.issue_button)
         layout.addLayout(info)
+        display = QHBoxLayout()
+        self.view_mode = FluentComboBox()
+        self.view_mode.addItems(["Boat 기준", "Tube 기준"])
+        self.scale = FluentComboBox()
+        self.scale.addItems(["자동", "폭 맞춤", "시간당 240 px"])
+        for label, widget in (("보기", self.view_mode), ("시간축", self.scale)):
+            display.addWidget(QLabel(label))
+            display.addWidget(widget)
+        display.addStretch()
+        self.timing_button = PushButton()
+        self.timing_button.clicked.connect(self.edit_timing)
+        display.addWidget(self.timing_button)
+        layout.addLayout(display)
         legend = QLabel('  '.join(f'<span style="color:{color}">■</span> {label}'
                                   for label, color in (("Normal", COLORS["NORMAL"]),
                                                        ("Rework", COLORS["REWORK"]),
@@ -269,6 +422,12 @@ class BoatTimelineDialog(QDialog):
                                                        ("연속 Abort (A2 이상)", ABORT_COLORS[3]),
                                                        ("기타", COLORS["OTHER"]))))
         layout.addWidget(legend)
+        self.gap_legend = QLabel("　".join(f'<span style="color:{color}">━</span> {name}'
+                                          for name, _, color in PHASES)
+                                 + f'　<span style="color:{EXCESS_COLOR}">━</span> 표준 초과')
+        legend.setText(legend.text() + '　<span style="color:#15803d">▶</span> Run count 1'
+                       + '　<span style="color:#cf2039">✕</span> 다음 Run에서 count 초기화')
+        layout.addWidget(self.gap_legend)
 
         split = QSplitter(Qt.Vertical)
         self.timeline = QTableView()
@@ -278,6 +437,7 @@ class BoatTimelineDialog(QDialog):
         self.timeline.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
         self.timeline.verticalHeader().setDefaultSectionSize(30)
         self.timeline.setSelectionMode(QAbstractItemView.NoSelection)
+        self.timeline.setHorizontalScrollMode(QAbstractItemView.ScrollPerPixel)
         self.timeline.setShowGrid(False)
         bars = RunBars(self.timeline)
         self.timeline.setItemDelegate(bars)
@@ -300,9 +460,24 @@ class BoatTimelineDialog(QDialog):
         split.setSizes([400, 200])
         layout.addWidget(split, 1)
         for signal in (self.first.dateChanged, self.last.dateChanged, self.tube.currentIndexChanged,
-                       self.boat.currentIndexChanged, self.abort_only.toggled):
+                       self.boat.currentIndexChanged, self.abort_only.toggled, self.view_mode.currentIndexChanged):
             signal.connect(self.apply_filters)
+        self.scale.currentIndexChanged.connect(self.update_scale)
         self.reload()
+
+    def edit_timing(self):
+        editor = TimingDialog(self.seconds, self)
+        if editor.exec() == QDialog.Accepted:
+            self.seconds = editor.values()
+            self.settings.setValue(TIMING_KEY, ",".join(map(str, self.seconds)))
+            self.apply_filters()
+        editor.deleteLater()
+
+    def update_scale(self):
+        model = self.timeline_model
+        pixels = (100 if model.by_tube else 50, 0, 240)[self.scale.currentIndex()]
+        hours = (model.end - model.start).total_seconds() / 3600
+        self.timeline.horizontalHeader().setMinimumSectionSize(max(16, min(120000, ceil(pixels * hours))))
 
     def browse(self):
         path = QFileDialog.getExistingDirectory(self, "RecipeDailyHistoryLog 폴더 선택", str(self.directory))
@@ -372,15 +547,30 @@ class BoatTimelineDialog(QDialog):
         start = datetime.combine(self.first.date().toPython(), time.min)
         end = datetime.combine(self.last.date().toPython() + timedelta(days=1), time.min)
         matches = []
+        by_tube = self.view_mode.currentIndex() == 1
+        gaps = defaultdict(list)
         if start < end:
             tube = self.tube.currentText() if self.tube.currentIndex() > 0 else None
             boat = self.boat.currentText() if self.boat.currentIndex() > 0 else None
             matches = [r for r in self.index.between(start, end)
                        if (not tube or tube == r.tube) and (not boat or boat == r.boat)]
+            if not by_tube:
+                for gap in self.index.gaps_between(start, end, boat):
+                    if tube and (gap.previous.tube != tube or gap.following.tube != tube):
+                        continue
+                    if self.abort_only.isChecked() and (gap.previous.kind != "ABORT" or gap.following.kind != "ABORT"):
+                        continue
+                    gaps[gap.previous.boat].append(gap)
         aborts = sum(r.kind == "ABORT" for r in matches)
         visible = [r for r in matches if r.kind == "ABORT"] if self.abort_only.isChecked() else matches
         self.details.set_runs(visible)
-        self.timeline_model.set_runs(visible, start, max(end, start + timedelta(days=1)))
+        self.timeline_model.set_runs(visible, start, max(end, start + timedelta(days=1)),
+                                     by_tube=by_tube, gaps=gaps, reset_after=self.index.reset_after,
+                                     seconds=self.seconds)
+        self.timing_button.setText(f"표준 시간 설정 · {duration(sum(self.seconds))}")
+        self.gap_legend.setVisible(not by_tube)
+        self.timing_button.setVisible(not by_tube)
+        self.update_scale()
         self.timeline.horizontalHeader().viewport().update()
         if self.scan and not self.index.runs:
             message = "운전 이력을 읽는 중…"
@@ -389,6 +579,8 @@ class BoatTimelineDialog(QDialog):
         elif matches:
             message = (f"운전 {len(matches):,}건   ·   Abort {aborts:,}건 ({aborts / len(matches):.1%})"
                        f"   ·   표시 {len(visible):,}건")
+        elif gaps:
+            message = "조회 기간에 Run 사이 대기 구간만 있습니다."
         elif self.index.runs:
             message = "선택한 조건에 해당하는 운전 이력이 없습니다."
         else:

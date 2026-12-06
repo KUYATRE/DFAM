@@ -1,8 +1,8 @@
 """Boat runs recorded in equipment RecipeDailyHistoryLog CSV files."""
 
 import csv
-from bisect import bisect_left
-from collections import Counter
+from bisect import bisect_left, bisect_right
+from collections import Counter, defaultdict
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -23,6 +23,27 @@ class BoatRun:
     kind: str
     source: Path
     streak: int = 0
+
+    @property
+    def count_number(self):
+        whole, _, decimal = self.count.partition(".")
+        if whole.isascii() and whole.isdecimal() and len(whole) < 16 and not decimal.strip("0"):
+            return int(whole)
+        return None
+
+
+@dataclass(frozen=True, slots=True)
+class BoatGap:
+    previous: BoatRun
+    following: BoatRun
+
+    @property
+    def start(self):
+        return self.previous.end
+
+    @property
+    def end(self):
+        return self.following.start
 
 
 def _read_file(path, root, encoding, cancelled):
@@ -70,17 +91,39 @@ class RunIndex:
         self.latest_ends = []
         self.tubes = set()
         self.boats = set()
+        self.reset_after = set()
+        self.gaps = defaultdict(list)
+        previous = {}
+        occupied_until = {}
         latest = datetime.min
         for run in runs:
             latest = max(latest, run.end)
             self.latest_ends.append(latest)
             self.tubes.add(run.tube)
             self.boats.add(run.boat)
+            prior = previous.get(run.boat)
+            count = run.count_number
+            if prior and count is not None and prior[1] is not None and count < prior[1]:
+                self.reset_after.add(prior[0])
+            previous[run.boat] = run, count
+            # Overlapping log entries still describe an occupied boat until the last one ends.
+            occupant = occupied_until.get(run.boat)
+            if occupant and occupant.end < run.start:
+                self.gaps[run.boat].append(BoatGap(occupant, run))
+            if not occupant or run.end >= occupant.end:
+                occupied_until[run.boat] = run
 
     def between(self, start, end):
         left = bisect_left(self.latest_ends, start)
         right = bisect_left(self.runs, end, lo=left, key=lambda run: run.start)
         return (r for r in self.runs[left:right] if r.end > start or r.start == start)
+
+    def gaps_between(self, start, end, boat=None):
+        groups = (self.gaps.get(boat, ()),) if boat else self.gaps.values()
+        for gaps in groups:
+            left = bisect_right(gaps, start, key=lambda gap: gap.end)
+            right = bisect_left(gaps, end, lo=left, key=lambda gap: gap.start)
+            yield from gaps[left:right]
 
 
 def _file_day(path):

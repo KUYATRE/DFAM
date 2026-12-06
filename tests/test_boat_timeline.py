@@ -1,19 +1,21 @@
 import os
 import unittest
 from collections import Counter
-from datetime import datetime
+from dataclasses import replace
+from datetime import datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import monotonic
+from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import QCoreApplication, QDate, QEvent, Qt
+from PySide6.QtCore import QCoreApplication, QDate, QEvent, QSettings, QTimer, Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
-from boat_history import RunIndex, load_boat_history
-from boat_timeline import BoatTimelineDialog
+from boat_history import BoatGap, RunIndex, load_boat_history
+from boat_timeline import BoatTimelineDialog, PHASES, RunBars, gap_segments, standard_times
 
 
 HEADER = "JobID,BoatID,BoatRCount,RecipeName,Step,RunTime,CycleTime,StartTime,EndTime,Status\n"
@@ -98,6 +100,77 @@ class BoatHistoryTests(unittest.TestCase):
         dialog.boat.setCurrentText("33")
         self.assertEqual(dialog.details.rowCount(), 0)
         self.assertEqual(dialog.timeline_model.rowCount(), 0)
+
+    def test_reset_uses_next_run_of_same_boat_and_gaps_skip_overlaps(self):
+        first = load_boat_history(self.root)[0][0]
+        start = first.start
+
+        def interval(begin, end, count, tube):
+            return replace(first, start=start + timedelta(minutes=begin), end=start + timedelta(minutes=end),
+                           count=count, tube=tube)
+
+        outer = interval(0, 20, "8", "T1")
+        other_boat = replace(outer, boat="33")
+        inner = interval(5, 10, "9", "T1")
+        reset = interval(70, 80, "01.0", "T2")
+        repeat = interval(85, 90, "1", "T2")
+        unknown = interval(95, 100, "", "T2")
+        index = RunIndex([outer, other_boat, inner, reset, repeat, unknown])
+        self.assertEqual(index.reset_after, {inner})
+        self.assertEqual(reset.count_number, 1)
+        self.assertIsNone(unknown.count_number)
+        gaps = list(index.gaps_between(start + timedelta(minutes=30), start + timedelta(minutes=40)))
+        self.assertEqual(gaps, [BoatGap(outer, reset)])
+        self.assertEqual(list(index.gaps_between(outer.end, reset.start, boat="33")), [])
+
+    def test_phase_lengths_and_threshold_to_the_second(self):
+        first, following = load_boat_history(self.root)[0][:2]
+        seconds = tuple(n for _, n, _ in PHASES)
+        for elapsed, lengths in ((0, []), (121, [120, 1]), (1650, list(seconds)),
+                                 (1651, [*seconds, 1])):
+            gap = BoatGap(first, replace(following, start=first.end + timedelta(seconds=elapsed)))
+            segments = list(gap_segments(gap, seconds))
+            self.assertEqual([(b - a).total_seconds() for a, b, _, _ in segments], lengths)
+        self.assertEqual(segments[-1][2], "표준 초과")
+        self.assertEqual([s[2] for s in gap_segments(gap, (0, 0, 0, 0))], ["표준 초과"])
+
+    def test_tube_labels_filters_and_timing_editor(self):
+        settings = QSettings(str(self.root / "test.ini"), QSettings.IniFormat)
+        with patch("boat_timeline.QSettings", return_value=settings):
+            dialog = BoatTimelineDialog(self.root)
+        self.addCleanup(self.close_dialog, dialog)
+        dialog.show()
+        self.wait_loaded(dialog)
+        model = dialog.timeline_model
+        normal = next(r for r in dialog.details.runs if r.kind == "NORMAL")
+        self.assertEqual(RunBars.label(normal, model.by_tube), "8")
+        dialog.abort_only.setChecked(True)
+        # Only adjacent aborts may be connected; the intervening rework stays hidden.
+        self.assertEqual([g.following.streak for row in model.lane_gaps for g in row], [2])
+        dialog.abort_only.setChecked(False)
+        dialog.view_mode.setCurrentText("Tube 기준")
+        self.assertEqual({name for name, _ in model.lanes}, {"TUBE01", "TUBE02"})
+        for tube, row in model.lanes:
+            for number, run in row:
+                self.assertEqual(tube, run.tube)
+                self.assertIs(dialog.details.runs[number], run)
+                self.assertEqual(RunBars.label(run, model.by_tube), run.boat)
+        self.assertFalse(any(model.lane_gaps))
+        dialog.view_mode.setCurrentText("Boat 기준")
+
+        def edit(accept):
+            editor = QApplication.activeModalWidget()
+            editor.inputs[3][1].setValue(45 if accept else 0)
+            if accept:
+                editor.accept()
+            else:
+                editor.reject()
+
+        for accept in (True, False):
+            QTimer.singleShot(0, lambda: edit(accept))
+            dialog.timing_button.click()
+            self.assertEqual(model.seconds, (120, 900, 300, 345))
+            self.assertEqual(standard_times(settings), model.seconds)
 
 
 if __name__ == "__main__":
