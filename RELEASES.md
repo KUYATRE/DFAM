@@ -1,7 +1,7 @@
 # DFAM / LogPlotter 버전 관리
 
 완성된 버전마다 소스 커밋과 annotated tag를 GitHub에 함께 올린다.
-현재 작업 브랜치는 `perf/gas-usage-first-calculation`이다. v3.08 UI에 이 브랜치의 v3.09 변경을 이어서 개발했다.
+Boat 타임라인의 작업 브랜치는 `feature/boat-history-timeline`이다.
 버전 태그를 기준으로 소스와 빌드 설정을 다시 가져올 수 있다.
 
 ## 개발 환경
@@ -54,6 +54,14 @@ git worktree add --detach ../DFAM-v2.17 v2.17
 ```
 
 ## 변경 이력
+
+### v3.15.0 — 2026-12-06
+
+- 왼쪽 메뉴의 `Boat Timeline`에서 RecipeDailyHistoryLog의 시작·종료 시각을 기준으로 Boat별 운전 구간을 표시한다. 막대를 누르면 해당 운전의 상세 행이 선택된다.
+- Normal, Rework, Abort를 색으로 구분한다. 같은 Boat에서 연속으로 발생한 Abort는 A2, A3 등으로 표시한다. 날짜 범위, Tube, Boat ID 및 Abort 필터를 제공한다.
+- 선택한 로그 폴더를 기억하고, 마지막 로그 날짜 기준 최근 2일을 먼저 표시한다. 최근 1일·2일·7일 버튼과 직접 기간 선택을 지원한다. 날짜별 파일은 최근 이력을 먼저 표시한 뒤 전체 이력으로 연속 Abort를 확정한다.
+- 기간 변경 시 시간 인덱스로 겹치는 운전만 조회하며, 화면에 보이는 Boat 행만 그린다. 읽지 못한 파일과 유효하지 않은 행은 로그 확인 버튼에서 확인할 수 있다.
+- Windows / Python 3.14.1에서 합성 로그 105,120건(2,190파일)의 첫 화면은 0.10초, 전체 이력 확인은 1.40초였다. 최근 1일·2일·7일 전환은 각각 12·14·20ms였다(Qt offscreen, 화면 갱신 포함, 전환 7회 중앙값). `python benchmarks/boat_timeline_benchmark.py --days 365`로 같은 규모에서 측정할 수 있다.
 
 ### v3.14.0 — 2026-12-01
 

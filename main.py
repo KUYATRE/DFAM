@@ -10,6 +10,7 @@ from step_statistics import calculate_step_statistics, StepStatisticsDialog
 from reference_comparison import ReferenceComparisonDialog
 from gas_usage_dialog import GasUsageDialog
 from latest_tube_logs import LatestTubeDialog, parse_log_filename
+from boat_timeline import BoatTimelineDialog
 
 from PySide6.QtGui import (
     QIcon, QAction, QPainter, QColor, QPen, QCursor, QBrush, QPainterPath
@@ -4243,6 +4244,8 @@ class MainWindow(FluentWindow):
         self.addSubInterface(self.settings_page, FIF.SETTING, "Settings", NavigationItemPosition.BOTTOM)
         self.navigationInterface.addItem("history", FIF.HISTORY, "Run History",
                                          onClick=self.plot_panel.show_history_dialog, selectable=False)
+        self.navigationInterface.addItem("boatTimeline", FIF.HISTORY, "Boat Timeline",
+                                         onClick=self.show_boat_timeline, selectable=False)
         self.setMinimumSize(1000, 680)
         self.navigationInterface.setMinimumExpandWidth(850)
         self.navigationInterface.setExpandWidth(188)
@@ -4256,6 +4259,18 @@ class MainWindow(FluentWindow):
             self.setMicaEffectEnabled(False)
         apply_chrome_input_styles(self)
 
+
+    def show_boat_timeline(self):
+        settings = QSettings("DFAM", "LogPlotter")
+        daily = "RecipeDailyHistoryLog"
+        default = self.history_dir.parent / daily
+        if not default.is_dir() and (Path.cwd() / daily).is_dir():
+            default = Path.cwd() / daily
+        directory = Path(settings.value("paths/boat_history_dir", str(default), type=str))
+        dialog = BoatTimelineDialog(directory, self)
+        dialog.folderChanged.connect(lambda path: settings.setValue("paths/boat_history_dir", path))
+        dialog.exec()
+        dialog.deleteLater()
 
     def _load_app_settings(self):
         settings = QSettings("DFAM", "LogPlotter")
