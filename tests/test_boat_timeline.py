@@ -183,6 +183,61 @@ class BoatHistoryTests(unittest.TestCase):
         self.assertEqual(segments[-1][2], "표준 초과")
         self.assertEqual([s[2] for s in gap_segments(gap, (0, 0, 0, 0))], ["표준 초과"])
 
+    def test_gap_hover_distinguishes_tube_idle_from_incoming_boat_wait(self):
+        self.root = self.root / "line"
+        self.root.mkdir()
+        self.write("T1", "a.csv",
+                   "1,A,1,R,1,,,2026-11-27 06:00:00,2026-11-27 07:00:00,NORMAL\n"
+                   "2,B,2,R,1,,,2026-11-27 07:10:00,2026-11-27 08:00:00,NORMAL\n")
+        self.write("T2", "b.csv",
+                   "3,B,1,R,1,,,2026-11-27 03:00:00,2026-11-27 05:00:00,NORMAL\n")
+        dialog = BoatTimelineDialog(self.root)
+        self.addCleanup(self.close_dialog, dialog)
+        dialog.show()
+        self.wait_loaded(dialog)
+        dialog.recent_days(1)
+        dialog.scale.setCurrentText("폭 맞춤")
+        model, view = dialog.timeline_model, dialog.timeline
+        delegate, viewport = view.itemDelegate(), view.viewport()
+        for mode, lane in (("Boat 기준", "B"), ("Tube 기준", "T1")):
+            dialog.view_mode.setCurrentText(mode)
+            self.app.processEvents()
+            self.assertIsNone(delegate.hovered_gap)
+            row = next(i for i, (name, _) in enumerate(model.lanes) if name == lane)
+            item = model.index(row, 0)
+            rect = view.visualRect(item)
+            pieces = list(delegate.gap_bars(item, rect))
+            gap, _, _, bar = max(pieces, key=lambda piece: piece[3].width())
+            point = bar.center().toPoint()
+            QTest.mouseMove(viewport, point)
+            self.assertIs(delegate.hovered_gap, gap)
+            self.assertIsNone(delegate.hovered_run)
+            self.assertIn("130분 00초", delegate.tip.text())
+            if model.by_tube:
+                self.assertIn("Tube 유휴시간 10분 00초", delegate.tip.text())
+                self.assertIn("Boat A → Boat B", delegate.tip.text())
+            else:
+                self.assertIn("초과 102분 30초", delegate.tip.text())
+            _, following, run_bar = list(delegate.bars(item, rect))[-1]
+            QTest.mouseMove(viewport, run_bar.center().toPoint())
+            self.assertIs(delegate.hovered_run, following)
+            self.assertIsNone(delegate.hovered_gap)
+            self.assertIn("130분 00초", delegate.tip.text())
+        dialog.abort_only.setChecked(True)
+        self.assertFalse(any(model.lane_gaps))
+        self.assertFalse(delegate.tip.isVisible())
+
+    def test_tube_gap_crosses_date_boundary_and_excludes_overlapping_occupancy(self):
+        first = load_boat_history(self.root)[0][0]
+        start = first.start
+        nested = replace(first, boat="B", start=start + timedelta(minutes=2), end=first.end - timedelta(minutes=1))
+        last = replace(first, boat="C", start=first.end + timedelta(days=2), end=first.end + timedelta(days=3))
+        index = RunIndex([first, nested, last])
+        middle = first.end + timedelta(hours=1)
+        self.assertEqual(list(index.gaps_between(middle, middle + timedelta(minutes=1), by_tube=True)),
+                         [BoatGap(first, last)])
+        self.assertNotIn(last, index.previous_boat_end)
+
     def test_tube_labels_filters_and_timing_editor(self):
         settings = QSettings(str(self.root / "test.ini"), QSettings.IniFormat)
         with patch("boat_timeline.QSettings", return_value=settings):
@@ -204,7 +259,10 @@ class BoatHistoryTests(unittest.TestCase):
                 self.assertEqual(tube, run.tube)
                 self.assertIs(dialog.details.runs[number], run)
                 self.assertEqual(RunBars.label(run, model.by_tube), run.boat)
-        self.assertFalse(any(model.lane_gaps))
+        for (tube, _), gaps in zip(model.lanes, model.lane_gaps):
+            for gap in gaps:
+                self.assertEqual((tube, tube), (gap.previous.tube, gap.following.tube))
+        self.assertTrue(any(model.lane_gaps))
         dialog.view_mode.setCurrentText("Boat 기준")
 
         def edit(accept):

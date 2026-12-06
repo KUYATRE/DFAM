@@ -33,7 +33,7 @@ class BoatRun:
 
 
 @dataclass(frozen=True, slots=True)
-class BoatGap:
+class RunGap:
     previous: BoatRun
     following: BoatRun
 
@@ -44,6 +44,9 @@ class BoatGap:
     @property
     def end(self):
         return self.following.start
+
+
+BoatGap = RunGap  # Original name used by callers for same-boat intervals.
 
 
 def _read_file(path, root, encoding, cancelled):
@@ -94,8 +97,11 @@ class RunIndex:
         self.first_runs = set()
         self.reset_after = set()
         self.gaps = defaultdict(list)
+        self.tube_gaps = defaultdict(list)
+        self.previous_boat_end = {}
         previous = {}
-        occupied_until = {}
+        boat_occupants = {}
+        tube_occupants = {}
         latest = datetime.min
         for run in runs:
             latest = max(latest, run.end)
@@ -112,24 +118,38 @@ class RunIndex:
                 if count == 0 or (count == 1 and run.kind in ("NORMAL", "REWORK")):
                     self.first_runs.add(run)
             previous[run.boat] = run, count
-            # Overlapping log entries still describe an occupied boat until the last one ends.
-            occupant = occupied_until.get(run.boat)
-            if occupant and occupant.end < run.start:
-                self.gaps[run.boat].append(BoatGap(occupant, run))
-            if not occupant or run.end >= occupant.end:
-                occupied_until[run.boat] = run
+            prior_boat = self._record_gap(run, run.boat, boat_occupants, self.gaps)
+            if prior_boat is not None:
+                self.previous_boat_end[run] = prior_boat.end
+            self._record_gap(run, run.tube, tube_occupants, self.tube_gaps)
+
+    @staticmethod
+    def _record_gap(run, key, occupants, gaps):
+        # Overlapping runs occupy the boat or tube until the last of them finishes.
+        occupant = occupants.get(key)
+        if occupant and occupant.end < run.start:
+            gaps[key].append(RunGap(occupant, run))
+        if not occupant or run.end >= occupant.end:
+            occupants[key] = run
+        return occupant
 
     def between(self, start, end):
         left = bisect_left(self.latest_ends, start)
         right = bisect_left(self.runs, end, lo=left, key=lambda run: run.start)
         return (r for r in self.runs[left:right] if r.end > start or r.start == start)
 
-    def gaps_between(self, start, end, boat=None):
-        groups = (self.gaps.get(boat, ()),) if boat else self.gaps.values()
+    def gaps_between(self, start, end, boat=None, *, by_tube=False, tube=None):
+        collection, key = (self.tube_gaps, tube) if by_tube else (self.gaps, boat)
+        groups = (collection.get(key, ()),) if key else collection.values()
         for gaps in groups:
             left = bisect_right(gaps, start, key=lambda gap: gap.end)
             right = bisect_left(gaps, end, lo=left, key=lambda gap: gap.start)
-            yield from gaps[left:right]
+            for gap in gaps[left:right]:
+                if boat and (gap.previous.boat != boat or gap.following.boat != boat):
+                    continue
+                if tube and (gap.previous.tube != tube or gap.following.tube != tube):
+                    continue
+                yield gap
 
 
 def _file_day(path):

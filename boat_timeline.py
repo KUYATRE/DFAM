@@ -31,6 +31,7 @@ PHASES = (
     ("Automation cooling", 300, "#43b7a2"), ("Loading", 330, "#ab91d2"),
 )
 EXCESS_COLOR = "#ed6a17"
+TUBE_IDLE_COLOR = "#657f9b"
 TIMING_KEY = "boatTimeline/standardSeconds"
 FIELDS = (
     ("Boat ID", "boat"), ("Tube", "tube"), ("상태", "status"), ("연속 Abort", "streak"),
@@ -142,7 +143,7 @@ class TimelineModel(QAbstractTableModel):
         self.start = datetime.combine(datetime.today(), time.min)
         self.end = self.start + timedelta(days=1)
 
-    def set_runs(self, runs, start, end, *, by_tube, gaps, first_runs, reset_after, seconds):
+    def set_runs(self, runs, start, end, *, by_tube, gaps, first_runs, reset_after, previous_boat_end, seconds):
         # Parallel intervals on the same boat or tube remain individually selectable.
         groups = defaultdict(list)
         for index, run in enumerate(runs):
@@ -154,13 +155,14 @@ class TimelineModel(QAbstractTableModel):
                 track = []
                 tracks.append(track)
             track.append((index, run))
-        for boat in gaps:
-            if boat not in groups:
-                groups[boat].append([])
+        for name in gaps:
+            if name not in groups:
+                groups[name].append([])
         self.beginResetModel()
         self.start, self.end = start, end
         self.by_tube, self.seconds, self.reset_after = by_tube, seconds, reset_after
         self.first_runs = first_runs
+        self.previous_boat_end = previous_boat_end
         self.lanes = []
         self.lane_gaps = []
         for name in sorted(groups, key=lambda v: (len(v), v)):
@@ -185,6 +187,16 @@ class TimelineModel(QAbstractTableModel):
 
     def fraction(self, moment):
         return (moment - self.start) / (self.end - self.start)
+
+    def wait_label(self, run):
+        previous_end = self.previous_boat_end.get(run)
+        if previous_end is None:
+            value = "이전 Run 기록 없음"
+        elif previous_end > run.start:
+            value = "산정 불가 (Run 중첩)"
+        else:
+            value = duration((run.start - previous_end).total_seconds())
+        return f"Boat {run.boat} 대기시간　{value}"
 
     def ticks(self, width):
         hours = (self.end - self.start).total_seconds() / 3600
@@ -215,6 +227,7 @@ class RunBars(QStyledItemDelegate):
         self.view = view
         self.viewport = view.viewport()
         self.hovered_run = None
+        self.hovered_gap = None
         self.hover_rect = QRect()
         self.tip = QLabel(view.window())
         self.tip.setAttribute(Qt.WA_TransparentForMouseEvents)
@@ -250,6 +263,13 @@ class RunBars(QStyledItemDelegate):
             yield number, run, QRectF(rect.x() + min(left, rect.width() - 2), rect.y() + 10,
                                       max(2, right - left), rect.height() - 14)
 
+    @staticmethod
+    def gap_rect(model, rect, start, end):
+        left = max(0., model.fraction(start))
+        right = min(1., model.fraction(end))
+        return QRectF(rect.x() + left * rect.width(), rect.center().y() + 1,
+                      max(0., right - left) * rect.width(), 5)
+
     def gap_bars(self, index, rect, times=None):
         model = index.model()
         gaps = model.lane_gaps[index.row()]
@@ -258,12 +278,11 @@ class RunBars(QStyledItemDelegate):
             last = bisect_right(gaps, times[1], lo=first, key=lambda gap: gap.start)
             gaps = gaps[first:last]
         for gap in gaps:
-            for start, end, name, color in gap_segments(gap, model.seconds):
-                left = max(0., model.fraction(start))
-                right = min(1., model.fraction(end))
-                if right > left:
-                    bar = QRectF(rect.x() + left * rect.width(), rect.center().y() + 1,
-                                 (right - left) * rect.width(), 5)
+            segments = (((gap.start, gap.end, "Tube 유휴", TUBE_IDLE_COLOR),) if model.by_tube
+                        else gap_segments(gap, model.seconds))
+            for start, end, name, color in segments:
+                bar = self.gap_rect(model, rect, start, end)
+                if bar.width() > 0:
                     yield gap, name, color, bar
 
     @staticmethod
@@ -285,7 +304,10 @@ class RunBars(QStyledItemDelegate):
             painter.drawLine(x, rect.top(), x, rect.bottom())
         model = index.model()
         times = self.visible_times(model, rect, option.widget.viewport().rect())
-        for _, _, color, bar in self.gap_bars(index, rect, times):
+        for gap, _, color, bar in self.gap_bars(index, rect, times):
+            if gap is self.hovered_gap:
+                painter.fillRect(bar.adjusted(0, -3, 0, 3), QColor("#172c42"))
+                bar = bar.adjusted(0, -1, 0, 1)
             painter.fillRect(bar, QColor(color))
         painter.setRenderHint(QPainter.Antialiasing)
         for _, run, bar in self.bars(index, rect, times):
@@ -317,10 +339,19 @@ class RunBars(QStyledItemDelegate):
         return next((entry for entry in self.bars(index, rect, times) if entry[2].contains(point)), None)
 
     def clear_hover(self):
-        if self.hovered_run is not None:
+        if self.hovered_run is not None or self.hovered_gap is not None:
             self.viewport.update(self.hover_rect)
             self.hovered_run = None
+            self.hovered_gap = None
         self.tip.hide()
+
+    def set_hover(self, bar, *, run=None, gap=None):
+        if self.hovered_run is run and self.hovered_gap is gap:
+            return
+        self.clear_hover()
+        self.hovered_run, self.hovered_gap = run, gap
+        self.hover_rect = bar.toAlignedRect().adjusted(-2, -4, 2, 4)
+        self.viewport.update(self.hover_rect)
 
     def show_tip(self, lines, point):
         text = f"<b>{escape(lines[0])}</b><br>" + "<br>".join(map(escape, lines[1:]))
@@ -348,27 +379,27 @@ class RunBars(QStyledItemDelegate):
         hit = self.hit(index, rect, point)
         if hit:
             _, run, bar = hit
-            if self.hovered_run is not run:
-                self.clear_hover()
-                self.hovered_run = run
-                self.hover_rect = bar.toAlignedRect().adjusted(-2, -2, 2, 2)
-                self.viewport.update(self.hover_rect)
+            self.set_hover(bar, run=run)
             lines = [f"Boat {run.boat} · {run.tube} · Run count {run.count or '—'}", f"{run.status} · {run.recipe}",
-                     f"{run.start} ~ {run.end}", f"Job {run.job} · Step {run.step}"]
+                     f"{run.start} ~ {run.end}", f"Job {run.job} · Step {run.step}", index.model().wait_label(run)]
             if run.streak:
                 lines.append(f"연속 Abort {run.streak}회")
             self.show_tip(lines, point)
             return
-        if self.hovered_run is not None:
-            self.clear_hover()
-        times = self.visible_times(index.model(), rect, QRect(point, point))
+        model = index.model()
+        times = self.visible_times(model, rect, QRect(point, point))
         for gap, phase, _, bar in self.gap_bars(index, rect, times):
-            if bar.adjusted(0, -2, 0, 2).contains(point):
+            if bar.adjusted(0, -3, 0, 3).contains(point):
+                self.set_hover(self.gap_rect(model, rect, gap.start, gap.end), gap=gap)
                 elapsed = (gap.end - gap.start).total_seconds()
-                standard = sum(index.model().seconds)
-                lines = [f"Boat {gap.previous.boat} · {phase}", f"{gap.start} ~ {gap.end}",
-                         f"Run 간격 {duration(elapsed)} · 표준 {duration(standard)}",
-                         f"초과 {duration(max(0, elapsed - standard))}"]
+                if model.by_tube:
+                    lines = [f"{gap.following.tube} · Tube 유휴시간 {duration(elapsed)}",
+                             f"Boat {gap.previous.boat} → Boat {gap.following.boat}"]
+                else:
+                    standard = sum(model.seconds)
+                    lines = [f"Boat {gap.following.boat} · {phase}",
+                             f"표준 {duration(standard)} · 초과 {duration(max(0, elapsed - standard))}"]
+                lines.extend([f"{gap.start} ~ {gap.end}", model.wait_label(gap.following)])
                 self.show_tip(lines, point)
                 return
         self.clear_hover()
@@ -492,9 +523,9 @@ class BoatTimelineDialog(QDialog):
                                                        ("연속 Abort (A2 이상)", ABORT_COLORS[3]),
                                                        ("기타", COLORS["OTHER"]))))
         layout.addWidget(legend)
-        self.gap_legend = QLabel("　".join(f'<span style="color:{color}">━</span> {name}'
-                                          for name, _, color in PHASES)
-                                 + f'　<span style="color:{EXCESS_COLOR}">━</span> 표준 초과')
+        self.boat_gap_legend = "　".join(f'<span style="color:{color}">━</span> {name}'
+                                       for name, _, color in PHASES) + f'　<span style="color:{EXCESS_COLOR}">━</span> 표준 초과'
+        self.gap_legend = QLabel()
         legend.setText(legend.text() + '　<span style="color:#15803d">▶</span> 첫 Run'
                        + '　<span style="color:#cf2039">✕</span> 다음 Run에서 count 초기화')
         layout.addWidget(self.gap_legend)
@@ -624,22 +655,20 @@ class BoatTimelineDialog(QDialog):
             boat = self.boat.currentText() if self.boat.currentIndex() > 0 else None
             matches = [r for r in self.index.between(start, end)
                        if (not tube or tube == r.tube) and (not boat or boat == r.boat)]
-            if not by_tube:
-                for gap in self.index.gaps_between(start, end, boat):
-                    if tube and (gap.previous.tube != tube or gap.following.tube != tube):
-                        continue
-                    if self.abort_only.isChecked() and (gap.previous.kind != "ABORT" or gap.following.kind != "ABORT"):
-                        continue
-                    gaps[gap.previous.boat].append(gap)
+            for gap in self.index.gaps_between(start, end, boat, by_tube=by_tube, tube=tube):
+                if self.abort_only.isChecked() and (gap.previous.kind != "ABORT" or gap.following.kind != "ABORT"):
+                    continue
+                gaps[gap.previous.tube if by_tube else gap.previous.boat].append(gap)
         aborts = sum(r.kind == "ABORT" for r in matches)
         visible = [r for r in matches if r.kind == "ABORT"] if self.abort_only.isChecked() else matches
         self.details.set_runs(visible)
         self.timeline_model.set_runs(visible, start, max(end, start + timedelta(days=1)),
                                      by_tube=by_tube, gaps=gaps, reset_after=self.index.reset_after,
                                      first_runs=self.index.first_runs if self.scan is None else (),
-                                     seconds=self.seconds)
+                                     previous_boat_end=self.index.previous_boat_end, seconds=self.seconds)
         self.timing_button.setText(f"표준 시간 설정 · {duration(sum(self.seconds))}")
-        self.gap_legend.setVisible(not by_tube)
+        self.gap_legend.setText(f'<span style="color:{TUBE_IDLE_COLOR}">━</span> Tube 유휴시간'
+                                if by_tube else self.boat_gap_legend)
         self.timing_button.setVisible(not by_tube)
         self.update_scale()
         self.timeline.horizontalHeader().viewport().update()
