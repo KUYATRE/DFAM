@@ -1,393 +1,541 @@
-"""Compare heating performance across individual RecipeProcLog run files."""
+"""Read RecipeProcLog and measure one fixed Profile-PV band within each heating step."""
 
-from collections import Counter, defaultdict
-from contextlib import contextmanager, nullcontext
-from dataclasses import astuple, dataclass, replace
+import hashlib
+import itertools
 import json
-from math import ceil
-from pathlib import Path
 import re
-import sqlite3
+from collections import Counter, defaultdict
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
 
-from latest_tube_logs import parse_log_filename, recipe_log_directories
 from gas_usage_cache import source_stamp
-
-
-CHANNEL = re.compile(r"([^()]+)\((sp|spike|profile)\)")
-METADATA = {"time", "recipename", "stepno", "stepname"}
-END_STEPS = {"process end", "end recipe", "boat out", "ready"}
-WINDOW = 8
-
-
-@dataclass(frozen=True, order=True)
-class Channel:
-    tube: str
-    recipe: str
-    step: str
-    occurrence: int
-    program: str
-    zone: str
-    tc: str
-
-
-@dataclass(frozen=True)
-class Reading:
-    run: int
-    start: pd.Timestamp
-    initial: float
-    target: float
-    peak: float
-    minutes: float
-    reach_minutes: float | None
-    rate: float
-    required: float
-    ramp_minutes: float
-    set_change: float
-    source: Path | None = None
-
-
-@dataclass(frozen=True)
-class Forecast:
-    status: str
-    count: int
-    slope: float | None = None
-    remaining: int | None = None
-
-    @property
-    def suspect(self):
-        return self.status in {"승온 속도 저하", "반복 미도달 · 수명 종료 의심"}
-
-
-def forecast(history):
-    """Compare consecutive runs under similar demand and extrapolate to today's required rate."""
-    last = history[-1]
-    recent = [last]
-    for prev in reversed(history[:-1]):
-        if last.reach_minutes is not None and len(recent) == WINDOW:
-            break
-        if (prev.run + 1 != recent[-1].run
-                or abs(prev.minutes - last.minutes) > 0.2 * last.minutes
-                or abs((prev.target - prev.initial) - (last.target - last.initial))
-                    > 0.2 * (last.target - last.initial)
-                or abs(prev.set_change - last.set_change) > max(2, 0.2 * last.set_change)
-                or abs(prev.ramp_minutes - last.ramp_minutes) > 0.2 * last.minutes):
-            break
-        recent.append(prev)
-    n = len(recent)
-    if last.reach_minutes is None:
-        if n >= 2 and recent[1].reach_minutes is None:
-            status = ("반복 미도달 · 수명 종료 의심" if any(r.reach_minutes is not None for r in recent)
-                      else "반복 미도달 · 정상 도달 이력 확인 필요")
-            return Forecast(status, n)
-        return Forecast("최근 Run 목표 미도달", n)
-    if n < 4:
-        return Forecast("비교 Run 부족", n)
-    rates = np.array([r.rate for r in reversed(recent)])
-    x = np.arange(n)
-    slope, intercept = np.polyfit(x, rates, 1)
-    total = np.sum((rates - rates.mean()) ** 2)
-    if slope >= 0 or total == 0 or -slope * (n - 1) < 0.05 * rates[0]:
-        return Forecast("뚜렷한 저하 없음", n)
-    fit = 1 - np.sum((rates - (intercept + slope * x)) ** 2) / total
-    if fit < 0.7 or np.count_nonzero(np.diff(rates) < 0) < ceil((n - 1) * 0.65):
-        return Forecast("추세 불확실", n)
-    remaining = max(1, ceil((last.rate - last.required) / -slope))
-    return Forecast("승온 속도 저하", n, float(slope), remaining)
-
-
-def _sustained_rise(times, tc):
-    """Check progress across elapsed time, independent of an absolute °C/min cutoff."""
-    if len(tc) < 4:
-        return False
-    edges = np.searchsorted(times, np.linspace(times[0], times[-1], 5)[1:-1])
-    if np.any(np.diff(np.r_[0, edges, len(tc)]) == 0):
-        return False
-    levels = np.array([np.median(part) for part in np.split(tc, edges)])
-    changes = np.diff(levels)
-    gain = levels[-1] - levels[0]
-    diffs = np.diff(tc)
-    noise = np.median(np.abs(diffs - np.median(diffs)))
-    smooth = np.median(np.lib.stride_tricks.sliding_window_view(tc, 3), axis=1)
-    return (gain > 2 * noise and np.count_nonzero(changes > 0) >= 2
-            and changes.min() >= -noise and np.diff(smooth).max() < gain)
-
-
-def _reading(times, sp, tc, tolerance, run, start):
-    """Measure until the first sustained attainment, or over the entire available window."""
-    distinct = np.r_[np.diff(times) > 0, True]
-    times, sp, tc = times[distinct], sp[distinct], tc[distinct]
-    if len(tc) < 4 or not np.isfinite(tc).all():
-        return None
-    target = sp[-1]
-    threshold = target - tolerance
-    # Ignore an initial equilibrium hold before the first heating demand.
-    ramp = np.flatnonzero(np.diff(sp) > 0)
-    demand = np.flatnonzero(tc < sp - tolerance)
-    starts = [int(values[0]) for values in (demand, ramp) if len(values)]
-    if not starts:
-        return None
-    i = min(starts)
-    times, tc, sp = times[i:], tc[i:], sp[i:]
-    if len(tc) < 4 or tc[0] >= threshold or times[-1] <= times[0]:
-        return None
-    elapsed = (times - times[0]) / 60
-    # Three consecutive observations suppress isolated TC spikes.
-    sustained = np.minimum.reduce([tc[:-2], tc[1:-1], tc[2:]])
-    hit = np.flatnonzero((sp[:-2] == target) & (sustained >= threshold))
-    stop = hit[0] + 3 if len(hit) else len(tc)
-    if not _sustained_rise(times[:stop], tc[:stop]):
-        return None
-    reached = float(elapsed[hit[0]]) if len(hit) else None
-    if reached == 0:
-        return None
-    required = (threshold - tc[0]) / elapsed[-1]
-    peak = float(sustained.max())
-    rate = ((threshold - tc[0]) / reached if reached is not None
-            else max(0.0, peak - tc[0]) / elapsed[-1])
-    return Reading(run, start, float(tc[0]), float(target), peak, float(elapsed[-1]), reached,
-                   float(rate), float(required), float(elapsed[np.argmax(sp)]), float(target - sp[0]))
-
-
-def _measure_run(frame, tube, recipe, tolerance):
-    names = frame["stepname"]
-    steps = frame["stepno"].astype("string").fillna("").str.strip().str.replace(r"^(\d+)\.0+$", r"\1", regex=True)
-    step_change = (names.ne(names.shift()) | steps.ne(steps.shift())).to_numpy(dtype=bool, na_value=True)[1:]
-    times = (frame["time"] - frame["time"].iloc[0]).dt.total_seconds().to_numpy()
-    start = frame["time"].iloc[0]
-    for col in frame:
-        channel = CHANNEL.fullmatch(col)
-        if not channel or channel[2] != "sp":
-            continue
-        zone = channel[1]
-        sensors = {tc: f"{zone}({tc.lower()})" for tc in ("Spike", "Profile")
-                   if f"{zone}({tc.lower()})" in frame}
-        if not sensors:
-            continue
-        sp = frame[col].to_numpy(dtype=float)
-        # A lower setpoint ends the previous heating program. A rise, including a
-        # staircase ramp followed by a hold, belongs to the same target window.
-        splits = np.flatnonzero((np.diff(sp) < 0) | step_change) + 1
-        occurrences = Counter()
-        for a, b in zip([0, *splits], [*splits, len(frame)]):
-            step = steps.iloc[a] + " " + names.iloc[a]
-            occurrences[step] += 1
-            if (not steps.iloc[a] or names.iloc[a] in {"ready", "process start", "process end", "end recipe"}
-                    or b - a < 4 or not np.isfinite(sp[a:b]).all()):
-                continue
-            program = "상승" if sp[b - 1] > sp[a] else "고정"
-            for tc, sensor in sensors.items():
-                value = _reading(times[a:b], sp[a:b], frame[sensor].to_numpy(dtype=float)[a:b],
-                                 tolerance, 0, start)
-                if value:
-                    yield Channel(tube, recipe, step, occurrences[step], program, zone.upper(), tc), value
-
-
-def _column(name):
-    name = re.sub(r"[\s_\ufeff]+", "", name).casefold()
-    # Some RecipeProcLog controllers use register names for the same signals.
-    register = re.fullmatch(r"rti\d+(setpointz|stc|ptc)(\d+)", name)
-    if register:
-        sensor = {"setpointz": "sp", "stc": "spike", "ptc": "profile"}[register[1]]
-        return f"zone{register[2]}({sensor})"
-    if re.fullmatch(r"rti\d+recipestepnumber", name):
-        return "stepno"
-    if re.fullmatch(r"rtw\d+recipename", name):
-        return "recipename"
-    return name
-
-
-def _read_run(path):
-    def wanted(name):
-        name = _column(name)
-        return name in METADATA or bool(CHANNEL.fullmatch(name))
-    for encoding in ("utf-8-sig", "cp949"):
-        try:
-            frame = pd.read_csv(path, usecols=wanted, encoding=encoding, low_memory=False)
-            break
-        except UnicodeDecodeError:
-            if encoding == "cp949":
-                raise
-    frame.columns = [_column(c) for c in frame.columns]
-    if not {"time", "stepname", "stepno"}.issubset(frame):
-        raise ValueError("Time, Step Name 또는 Step No 열 누락")
-    if not any(CHANNEL.fullmatch(c) and not c.endswith("(sp)") and
-               c.split("(")[0] + "(sp)" in frame for c in frame):
-        raise ValueError("같은 Zone의 SP와 Spike 또는 Profile 열이 필요합니다.")
-    frame["time"] = pd.to_datetime(frame["time"].astype("string"), errors="coerce", format="mixed")
-    frame["stepname"] = frame["stepname"].fillna("").astype(str).str.strip().str.casefold()
-    if frame.empty or frame["time"].isna().any() or frame["stepname"].eq("").any():
-        raise ValueError("시간 또는 Step 기록이 불완전한 Run")
-    delta = frame["time"].diff().dt.total_seconds().iloc[1:]
-    if (delta < 0).any() or (delta > max(3, 3 * delta.median())).any():
-        raise ValueError("시간 기록이 불연속인 Run")
-    if "recipename" in frame and frame["recipename"].dropna().nunique() > 1:
-        raise ValueError("여러 레시피가 섞인 Run")
-    for col in frame:
-        if CHANNEL.fullmatch(col):
-            frame[col] = pd.to_numeric(frame[col], errors="coerce")
-    return frame
+from latest_tube_logs import parse_log_filename, recipe_log_directories
 
 
 @dataclass
-class RunFile:
-    path: Path
-    start: pd.Timestamp
-    first_step: str
-    last_step: str
-    readings: list
+class Settings:
+    low: float = 700
+    high: float = 730
+    max_gap: float = 5
+    near_cap_pct: float = 95
+    min_samples: int = 5
+    alpha: float = 0.3
+    consecutive: int = 3
+    sigma: float = 3
+    mv_delta: float = 5
+    duration_pct: float = 10
+    saturation_delta: float = 10
+    lag_delta: float = 5
+    cold_idle_hours: float = 0
+    log_columns: dict = field(default_factory=dict)
+    mappings: dict = field(default_factory=dict)
+    conditions: dict = field(default_factory=dict)
+
+    def extraction(self, tube, path):
+        return digest(
+            [
+                5,
+                self.low,
+                self.high,
+                self.max_gap,
+                self.near_cap_pct,
+                self.log_columns,
+                self.mappings.get(tube, {}) if tube else self.mappings,
+                self.conditions.get(str(path), ""),
+            ]
+        )
+
+    def rules(self):
+        return {
+            k: getattr(self, k)
+            for k in (
+                "alpha",
+                "consecutive",
+                "sigma",
+                "min_samples",
+                "mv_delta",
+                "duration_pct",
+                "saturation_delta",
+                "lag_delta",
+            )
+        }
 
 
-class HeaterCache:
-    """One completed snapshot in memory and versioned, file-level summaries on disk."""
+def digest(value):
+    return hashlib.sha256(json.dumps(value, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
 
-    def __init__(self, path):
-        self.path = Path(path)
-        self.snapshot = None
 
-    @contextmanager
-    def connection(self):
-        db = None
+@dataclass
+class Ramp:
+    path: str
+    tube: str
+    zone: str
+    recipe: str
+    step: str
+    start: str
+    end: str
+    low: float
+    high: float
+    tag_signature: str
+    stamp: str
+    mode: str = "미확인"
+    idle_hours: float | None = None
+    begin_s: float | None = None
+    end_s: float | None = None
+    reached: bool = False
+    duration: float | None = None
+    rate: float | None = None
+    mv: float | None = None
+    cap: float | None = None
+    cap_source: str = ""
+    cap_seconds: float | None = None
+    saturation: float | None = None
+    lag: float | None = None
+    power: float | None = None
+    energy: float | None = None
+    start_pv: float | None = None
+    sv_rate: float | None = None
+    quality: str = ""
+
+    def group(self):
+        return digest(
+            [
+                self.tube,
+                self.zone,
+                self.recipe,
+                self.step,
+                self.mode,
+                self.low,
+                self.high,
+                self.tag_signature,
+                self.cap,
+            ]
+        )
+
+    def eligible(self):
+        return (
+            not self.quality
+            and self.reached
+            and bool(self.recipe)
+            and self.cap is not None
+            and all(getattr(self, k) is not None for k in ("duration", "mv", "saturation", "lag"))
+        )
+
+
+def normalized(name):
+    return re.sub(r"[\s_\ufeff]+", "", str(name)).casefold()
+
+
+def canonical(name):
+    name = normalized(name)
+    match = re.fullmatch(r"rti\d+(setpointz|stc|ptc)(\d+)", name)
+    if match:
+        field = {"setpointz": "sp", "stc": "spike", "ptc": "profile"}[match[1]]
+        return f"zone{match[2]}({field})"
+    match = re.fullmatch(r"rti\d+zone(\d+)의제어출력값\(mv%\)", name)
+    if match:
+        return f"zone{match[1]}(mv)"
+    for exp, key in [
+        (r"rti\d+recipestepnumber", "stepno"),
+        (r"rtw\d+recipename", "recipename"),
+        (r"tb\d+rbdtubeid", "tubeid"),
+    ]:
+        if re.fullmatch(exp, name):
+            return key
+    return {"timestamp": "time", "datetime": "time"}.get(name, name)
+
+
+def mapped_fields(columns, log_columns):
+    fields = {canonical(c): c for c in columns}
+    fields.update({role: col for role, col in log_columns.items() if col in columns})
+    return fields
+
+
+def tags_for(columns, overrides, log_columns=None):
+    fields = mapped_fields(columns, log_columns or {})
+    roles = {
+        "profile": "pv",
+        "sp": "sv",
+        "sv": "sv",
+        "mv": "mv",
+        "spike": "spike",
+        "mvlimit": "cap_tag",
+        "mvmax": "cap_tag",
+        "powerkw": "power",
+        "powerw": "power",
+    }
+    zones = defaultdict(dict)
+    for key, col in fields.items():
+        match = re.fullmatch(r"([^()]+)\(([^()]+)\)", key)
+        if match and match[2] in roles:
+            z = zones[match[1].upper()]
+            z[roles[match[2]]] = col
+            if roles[match[2]] == "power":
+                z["unit"] = "W" if match[2] == "powerw" else "kW"
+    zones = {
+        z: spec
+        for z, spec in zones.items()
+        if "pv" in spec or "spike" in spec or (re.fullmatch(r"ZONE\d+", z) and ("mv" in spec or "sv" in spec))
+    }
+    for z, spec in overrides.items():
+        zones.setdefault(z, {}).update({k: v for k, v in spec.items() if v not in ("", None)})
+    return fields, zones
+
+
+def read_csv(path, **kwargs):
+    for enc in ("utf-8-sig", "cp949"):
         try:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            db = sqlite3.connect(self.path, timeout=1, isolation_level=None)
-            db.execute("""CREATE TABLE IF NOT EXISTS step_runs_v1 (
-                root TEXT, tolerance REAL, path TEXT, stamp TEXT, payload TEXT,
-                PRIMARY KEY(root, tolerance, path))""")
-        except (OSError, sqlite3.Error):
-            if db is not None:
-                db.close()
-            db = None
-        try:
-            yield db
-        finally:
-            if db is not None:
-                db.close()
+            return pd.read_csv(path, encoding=enc, low_memory=False, **kwargs)
+        except UnicodeDecodeError:
+            if enc == "cp949":
+                raise
 
 
-def _cached_run(db, key, stamp, path):
-    if db is None or stamp is None:
-        return None
-    try:
-        row = db.execute("SELECT payload FROM step_runs_v1 WHERE root=? AND tolerance=? AND path=? AND stamp=?",
-                         (*key, json.dumps(stamp))).fetchone()
-        if row:
-            start, first, last, rows, error = json.loads(row[0])
-            start = pd.Timestamp(start)
-            readings = [(Channel(*c), Reading(0, start, *values)) for c, values in rows]
-            return RunFile(path, start, first, last, readings), error
-    except (sqlite3.Error, ValueError, TypeError):
-        pass
-    return None
+def load_trace(path, overrides, log_columns=None):
+    columns = read_csv(path, nrows=0).columns
+    fields, zones = tags_for(columns, overrides, log_columns)
+    wanted = {
+        fields[k]
+        for k in ("time", "recipename", "stepno", "stepname", "tubeid", "eqpid", "abort", "status", "startmode")
+        if k in fields
+    }
+    for spec in zones.values():
+        wanted.update(spec[k] for k in ("pv", "sv", "mv", "cap_tag", "power") if k in spec)
+    if "time" not in fields or not zones:
+        raise ValueError("Time 또는 Zone 온도/출력 태그 없음")
+    frame = read_csv(path, usecols=lambda c: c in wanted)
+    raw_time = frame[fields["time"]].astype("string").str.strip()
+    time_only = raw_time.str.fullmatch(r"\d{1,2}:\d{2}(:\d{2}(\.\d+)?)?", na=False)
+    ticks = pd.to_datetime(raw_time.mask(time_only), format="mixed", errors="coerce")
+    bad_time = bool(ticks.isna().any())
+    valid = ticks.notna() & ~ticks.duplicated(keep="last")
+    frame = frame.loc[valid].reset_index(drop=True)
+    ticks = ticks.loc[valid].reset_index(drop=True)
+    if len(ticks) < 2 or not ticks.is_monotonic_increasing:
+        raise ValueError("시간 데이터 부족 또는 역순")
+    return frame, fields, zones, ticks, bad_time
 
 
-def _save_run(db, key, stamp, run, error):
-    if db is None or stamp is None:
+def vector(frame, spec, role):
+    col = spec.get(role)
+    if col not in frame:
+        return np.full(len(frame), np.nan)
+    return pd.to_numeric(frame[col], errors="coerce").to_numpy(dtype=float, na_value=np.nan)
+
+
+def first_value(frame, fields, key):
+    if key not in fields:
+        return ""
+    vals = frame[fields[key]].dropna().astype(str).str.strip()
+    return next((s for s in vals if s), "")
+
+
+def step_spans(frame, fields, sv):
+    labels = []
+    for key in ("stepno", "stepname"):
+        if key in fields and frame[fields[key]].notna().any():
+            labels.append(frame[fields[key]].fillna("").astype(str).str.strip())
+    if labels:
+        names = labels[0] if len(labels) == 1 else labels[0] + " " + labels[1]
+        names = names.str.strip().to_numpy()
+        edges = np.r_[0, np.flatnonzero(names[:-1] != names[1:]) + 1, len(frame)]
+        counts = Counter()
+        for a, b in itertools.pairwise(edges):
+            counts[names[a]] += 1
+            if names[a]:
+                yield int(a), int(b), f"{names[a]} [{counts[names[a]]}]"
         return
-    # Run number and source are reassigned after sorting the current manifest.
-    values = [(astuple(c), (r.initial, r.target, r.peak, r.minutes, r.reach_minutes,
-                            r.rate, r.required, r.ramp_minutes, r.set_change)) for c, r in run.readings]
-    payload = json.dumps([run.start.isoformat(), run.first_step, run.last_step, values, error], ensure_ascii=False)
-    try:
-        db.execute("INSERT OR REPLACE INTO step_runs_v1 VALUES(?,?,?,?,?)", (*key, json.dumps(stamp), payload))
-    except sqlite3.Error:
-        pass
+    # One rising SV command and its following hold. A decrease ends the program.
+    edges = np.r_[0, np.flatnonzero(np.diff(sv) < 0) + 1, len(sv)]
+    for index, (a, b) in enumerate(itertools.pairwise(edges), 1):
+        up = np.flatnonzero(np.diff(sv[a:b]) > 0)
+        if len(up):
+            yield int(a + up[0]), int(b), f"SV Ramp [{index}]"
 
 
-def analyze_folder(root, tolerance=2.0, cancelled=lambda: False, progress=lambda message: None, *, cache=None):
-    root = Path(root).resolve()
-    if not root.is_dir():
-        raise ValueError(f"RecipeProcLog 폴더를 찾을 수 없습니다. {root}")
-    files = []
-    issues = []
-    for folder, tube_folder, names in recipe_log_directories(root, cancelled):
-        for name in names:
-            if cancelled():
-                return {}, []
-            meta = parse_log_filename(folder / name)
-            if meta is None or not meta.tube or not meta.recipe:
-                continue
-            if meta.dt is None:
-                issues.append(f"{meta.path.relative_to(root)} · 파일명 날짜 또는 시각 오류")
-                continue
-            tube = str(tube_folder or folder.relative_to(root) / meta.tube)
-            files.append((tube, meta, source_stamp(meta.path) if cache else None))
-    if not files and not cancelled() and not issues:
-        raise ValueError("RecipeProcLog의 Tube_레시피_Job_YYYYMMDD_HHMM[SS].csv 파일이 없습니다.")
-
-    files.sort(key=lambda item: item[1].path)
-    signature = (root, tolerance, tuple(stamp for _, _, stamp in files), tuple(issues))
-    cacheable = cache is not None and all(stamp is not None for _, _, stamp in files)
-    snapshot = cache.snapshot if cacheable else None
-    if snapshot and snapshot[0] == signature and not cancelled():
-        return snapshot[1]
-    with cache.connection() if cache else nullcontext() as db:
-        groups, stable = _load_files(files, root, tolerance, issues, db, cancelled, progress)
-    histories = _histories(groups, issues, cancelled)
-    result = dict(histories), issues
-    if cacheable and stable and not cancelled():
-        cache.snapshot = signature, result
-    return result if not cancelled() else ({}, [])
+def crossing(pv, seconds, level, first=0):
+    """First upward threshold crossing; never invent a crossing before log start."""
+    left, right = pv[first:-1], pv[first + 1 :]
+    hits = np.flatnonzero(
+        (left <= level) & (right >= level) & (right > left) & np.isfinite(left) & np.isfinite(right)
+    )
+    if not len(hits):
+        return None
+    i = first + int(hits[0])
+    fraction = (level - pv[i]) / (pv[i + 1] - pv[i])
+    return i, float(seconds[i] + fraction * (seconds[i + 1] - seconds[i]))
 
 
-def _load_files(files, root, tolerance, issues, db, cancelled, progress):
-    groups = defaultdict(dict)
-    stable = True
-    for i, (tube, meta, stamp) in enumerate(files, 1):
-        if cancelled():
-            break
-        path = meta.path.relative_to(root)
-        runs = groups[tube, meta.recipe]
-        identity = (meta.tube, meta.job_id, meta.dt)
-        if identity in runs and runs[identity].first_step:
-            issues.append(f"{path} · 중복 Run 파일 제외")
-            continue
-        key = str(root), tolerance, str(path)
-        cached = _cached_run(db, key, stamp, path)
-        if cached is not None:
-            run, error = cached
-        else:
-            progress(f"Run 분석 {i}/{len(files)} · {meta.path.name}")
-            error = ""
-            reusable = True
-            try:
-                frame = _read_run(meta.path)
-                names = frame["stepname"]
-                readings = list(_measure_run(frame, tube, meta.recipe, tolerance))
-                run = RunFile(path, frame["time"].iloc[0], names.iloc[0], names.iloc[-1], readings)
-            except (OSError, ValueError) as exc:
-                error = str(exc)
-                reusable = not isinstance(exc, OSError)
-                run = RunFile(path, pd.Timestamp(meta.dt), "", "", [])
-            if stamp is not None and source_stamp(meta.path) != stamp:
-                reusable = False
-                error = "분석 중 변경된 파일 · 다음 갱신 때 재확인"
-                run = RunFile(path, pd.Timestamp(meta.dt), "", "", [])
-            if reusable:
-                _save_run(db, key, stamp, run, error)
+def measure(row, sec, pv, sv, mv, caps, power, cfg, registered_cap=None):
+    entry = crossing(pv, sec, row.low)
+    if entry is None:
+        return False
+    hi = crossing(pv, sec, row.high, entry[0])
+    row.begin_s = entry[1]
+    row.end_s = hi[1] if hi else float(sec[-1])
+    row.reached = hi is not None
+    if row.end_s <= row.begin_s:
+        return False
+    left = np.maximum(sec[:-1], row.begin_s)
+    right = np.minimum(sec[1:], row.end_s)
+    used = right > left
+    dt = (right - left)[used]
+    span = row.end_s - row.begin_s
+    problems = []
+    if not hi:
+        problems.append("목표 PV 미도달")
+    if (np.diff(sec)[used] > cfg.max_gap).any():
+        problems.append("승온 구간 시간 결측")
+    if not (np.isfinite(pv[:-1][used]).all() and np.isfinite(pv[1:][used]).all()):
+        problems.append("승온 구간 PV 결측")
+    row.start_pv = float(pv[0]) if np.isfinite(pv[0]) else None
+    row.quality = " · ".join(filter(None, [row.quality, *problems]))
+    if any("결측" in p for p in problems):
+        return True
+    # Inspect progress across the interval, not just one upward threshold crossing.
+    knots = np.linspace(row.begin_s, row.end_s, 5)
+    sustained = np.all(np.diff(np.interp(knots, sec, pv)) > 0)
+    if not sustained:
+        commanded = re.search(r"heat\s*up|ramp|승온", row.step, re.IGNORECASE) or np.any(np.diff(sv) > 0)
+        if not hi and not commanded:
+            return False
+        row.quality = " · ".join(filter(None, [row.quality, "PV 지속 상승 불충분"]))
+        return True
+    if hi:
+        row.duration = span
+        row.rate = 60 * (row.high - row.low) / span
+
+    # SV and MV are held commands. Measured PV and power are interpolated in time.
+    def endpoints(series):
+        i = np.flatnonzero(used)
+        slope = (series[i + 1] - series[i]) / (sec[i + 1] - sec[i])
+        return series[i] + slope * (left[i] - sec[i]), series[i] + slope * (right[i] - sec[i])
+
+    commands = mv[:-1][used]
+    if np.isfinite(commands).all() and ((0 <= commands) & (commands <= 100)).all():
+        row.mv = float(dt @ commands / span)
+    else:
+        problems.append("MV 누락 또는 % 범위 오류")
+    limits = caps[:-1][used]
+    if np.isnan(limits).all() and registered_cap is not None:
+        limits = np.full_like(limits, registered_cap)
+        row.cap_source = "사용자 등록"
+    if np.isfinite(limits).all() and ((0 < limits) & (limits <= 100)).all() and np.ptp(limits) < 1e-8:
+        row.cap = float(limits[0])
+        if row.mv is not None:
+            if (commands > limits + 0.01).any():
+                problems.append("MV가 등록 상한 초과")
             else:
-                stable = False
-        runs[identity] = run
-        if error:
-            issues.append(f"{path} · {error}")
-    return groups, stable
+                row.cap_seconds = float(dt[commands >= limits * cfg.near_cap_pct / 100].sum())
+                row.saturation = 100 * row.cap_seconds / span
+    else:
+        problems.append("출력 상한 미등록·결측 또는 구간 중 변경")
+    targets = sv[:-1][used]
+    if np.isfinite(targets).all():
+        p0, p1 = endpoints(pv)
+        row.lag = float(dt @ (targets - (p0 + p1) / 2) / span)
+        row.sv_rate = float((targets[-1] - targets[0]) * 60 / span)
+    else:
+        problems.append("SV 결측")
+    a, b = endpoints(power)
+    if np.isfinite(a).all() and np.isfinite(b).all():
+        row.power = float(dt @ ((a + b) / 2) / span)
+        row.energy = row.power * span / 3600
+    row.quality = " · ".join(dict.fromkeys(filter(None, row.quality.split(" · ") + problems)))
+    return True
 
 
-def _histories(groups, issues, cancelled):
-    histories = defaultdict(list)
-    for runs in groups.values():
-        # Some recipes end with Boat Out, others have no named boundary steps.
-        # Use observed endings for this tube/recipe to catch cut-off files.
-        starts_with_known_ending = {r.first_step for r in runs.values() if r.last_step in END_STEPS}
-        ordered = sorted(runs.values(), key=lambda r: (r.start, r.path))
-        for number, run in enumerate(ordered, 1):
-            if cancelled():
-                return {}
-            if run.first_step in starts_with_known_ending and run.last_step not in END_STEPS:
-                issues.append(f"{run.path} · 같은 레시피의 종료 단계 이전에 끝난 Run 제외")
+def extract_file(path, rel, tube, meta, cfg, stamp, aborted=False):
+    if not tube:
+        header = read_csv(path, nrows=0).columns
+        tube_col = mapped_fields(header, cfg.log_columns).get("tubeid")
+        if tube_col:
+            tube = first_value(read_csv(path, usecols=[tube_col]), {"tubeid": tube_col}, "tubeid")
+    overrides = cfg.mappings.get(tube, {})
+    frame, fields, zones, times, bad_time = load_trace(path, overrides, cfg.log_columns)
+    sec = (times - times.iloc[0]).dt.total_seconds().to_numpy()
+    recipe = (
+        first_value(frame, fields, "recipename")
+        or (meta.recipe if meta else "")
+        or cfg.conditions.get(str(rel), "")
+    )
+    mode = first_value(frame, fields, "startmode") or "미확인"
+    notes = []
+    if not recipe:
+        notes.append("레시피 미확인 · 동일 조건 지정 필요")
+    if not tube:
+        tube = first_value(frame, fields, "tubeid")
+    if not tube:
+        notes.append("Tube ID 미확인")
+    if bad_time:
+        notes.append("시간 태그 결측")
+    if "abort" in fields:
+        vals = frame[fields["abort"]].dropna().astype(str).str.strip().str.lower()
+        aborted |= (~vals.isin(["", "0", "0.0", "false", "normal", "none", "no"])).any()
+    for key in ("status", "stepname"):
+        if key in fields:
+            aborted |= frame[fields[key]].astype(str).str.contains(r"\babort(?:ed)?\b", case=False).any()
+    if aborted or "abort" in recipe.casefold() or path.stem.casefold().endswith("_ab"):
+        notes.append("Abort 기록")
+    out = []
+    for zone, spec in zones.items():
+        pv, sv, mv, power = (vector(frame, spec, k) for k in ("pv", "sv", "mv", "power"))
+        if spec.get("unit") == "W":
+            power = power / 1000
+        caps = vector(frame, spec, "cap_tag")
+        base = {
+            "path": str(rel),
+            "tube": tube,
+            "zone": zone,
+            "recipe": recipe,
+            "start": str(times.iloc[0]),
+            "end": str(times.iloc[-1]),
+            "low": cfg.low,
+            "high": cfg.high,
+            "mode": mode,
+            "stamp": stamp,
+            "tag_signature": digest([spec, cfg.log_columns, cfg.near_cap_pct, cfg.max_gap]),
+            "cap_source": spec.get("cap_tag", ""),
+            "quality": " · ".join(notes),
+        }
+        count = len(out)
+        for a, b, step in step_spans(frame, fields, sv):
+            if b - a < 2:
                 continue
-            for channel, reading in run.readings:
-                histories[channel].append(replace(reading, run=number, source=run.path))
-    return histories
+            row = Ramp(step=step, **base)
+            if measure(row, sec[a:b], pv[a:b], sv[a:b], mv[a:b], caps[a:b], power[a:b], cfg, spec.get("cap")):
+                out.append(row)
+        if count == len(out):
+            row = Ramp(step="—", **base)
+            reason = "Profile PV 누락" if not np.isfinite(pv).any() else "고정 PV 승온 구간 식별 실패"
+            row.quality = " · ".join(filter(None, [row.quality, reason]))
+            out.append(row)
+    return out
+
+
+def abort_lookup(history_dir):
+    """RecipeHistoryLog records explicit aborts in the _AB suffix."""
+    if history_dir is None or not Path(history_dir).is_dir():
+        return set()
+    result = set()
+    for p in Path(history_dir).rglob("*_AB.csv"):
+        fields = p.stem[:-3].rsplit("_", 2)
+        if len(fields) == 3:
+            result.add((p.parent.name.casefold(), fields[0].casefold(), fields[1], fields[2]))
+    return result
+
+
+def shift_or_companion(path):
+    return bool(
+        re.fullmatch(r"tube\d+_\d{6}_\d{1,2}", path.stem, re.IGNORECASE)
+        or path.stem.upper().endswith(("_AB", "_END"))
+        or any(
+            p.casefold() in {"proclog", "recipehistorylog", "recipedailyhistorylog", "alarmhistorylog"}
+            for p in path.parts
+        )
+    )
+
+
+def scan(root, cfg, db, cancelled=lambda: False, progress=lambda s: None, history_dir=None, extra=None):
+    root = Path(root).resolve()
+    aborts = abort_lookup(history_dir)
+    files = []
+    for folder, tube_folder, names in recipe_log_directories(root, cancelled):
+        for name in sorted(names):
+            if name.lower().endswith(".csv"):
+                path = folder / name
+                # Shift-level ProcLog and companion recipe-history exports are not individual runs.
+                if shift_or_companion(path):
+                    continue
+                meta = parse_log_filename(path)
+                tube = str(
+                    tube_folder or (folder.relative_to(root) / meta.tube if meta else folder.relative_to(root))
+                )
+                files.append((path, meta, tube if tube != "." else ""))
+    issues = []
+    if extra and shift_or_companion(Path(extra)):
+        issues.append(f"{Path(extra).name} · Run별 RecipeProcLog가 아닌 파일")
+    elif extra and Path(extra).is_file() and not any(p == Path(extra) for p, _, _ in files):
+        path = Path(extra).resolve()
+        meta = parse_log_filename(path)
+        files.append((path, meta, meta.tube if meta else path.parent.name))
+    rows = []
+    if db is not None:
+        db.execute(
+            "CREATE TABLE IF NOT EXISTS ramp_cache_v1 (path TEXT, config TEXT, stamp TEXT, payload TEXT, PRIMARY KEY(path,config))"
+        )
+    for i, (path, meta, tube) in enumerate(files, 1):
+        if cancelled():
+            return [], []
+        rel = path.relative_to(root) if path.is_relative_to(root) else path
+        aborted = bool(
+            meta
+            and any(
+                (t.casefold(), meta.recipe.casefold(), meta.date_str, meta.time_str) in aborts
+                for t in (meta.tube, path.parent.name)
+            )
+        )
+        identity = source_stamp(path)
+        stamp = digest([identity, aborted])
+        key = str(path), digest([str(root), cfg.extraction(tube, rel)])
+        cached = (
+            db.execute(
+                "SELECT payload FROM ramp_cache_v1 WHERE path=? AND config=? AND stamp=?", (*key, stamp)
+            ).fetchone()
+            if db is not None and identity
+            else None
+        )
+        if cached:
+            try:
+                data, error = json.loads(cached[0])
+                rows.extend(Ramp(**item) for item in data)
+                if error:
+                    issues.append(f"{rel} · {error}")
+                continue
+            except (ValueError, TypeError):
+                pass
+        progress(f"Run {i}/{len(files)} · {path.name}")
+        error = ""
+        stable = bool(identity)
+        try:
+            values = extract_file(path, rel, tube, meta, cfg, stamp, aborted)
+        except (OSError, ValueError, UnicodeError) as exc:
+            values, error = [], str(exc)
+            stable &= not isinstance(exc, OSError)
+        if identity != source_stamp(path):
+            values, error, stable = [], "읽는 중 파일 변경", False
+        rows.extend(values)
+        if error:
+            issues.append(f"{rel} · {error}")
+        if db is not None and stable:
+            db.execute(
+                "INSERT OR REPLACE INTO ramp_cache_v1 VALUES(?,?,?,?)",
+                (*key, stamp, json.dumps([[asdict(v) for v in values], error], ensure_ascii=False)),
+            )
+    # Compute idle time using distinct runs, not different zones of the same run.
+    prior = {}
+    unique = {}
+    for row in sorted(rows, key=lambda r: (r.start, r.path)):
+        run = (row.tube, row.start)
+        if run not in unique:
+            idle = None
+            if row.tube in prior:
+                seconds = (pd.Timestamp(row.start) - pd.Timestamp(prior[row.tube])).total_seconds()
+                idle = seconds / 3600 if seconds >= 0 else None
+            unique[run] = idle
+            prior[row.tube] = max(prior.get(row.tube, row.end), row.end)
+        row.idle_hours = unique[run]
+        if row.mode == "미확인" and cfg.cold_idle_hours and row.idle_hours is not None:
+            row.mode = "냉간 추정" if row.idle_hours >= cfg.cold_idle_hours else "재승온 추정"
+    # Archived copies of a run must not count as additional runs.
+    seen = set()
+    clean = []
+    for r in sorted(rows, key=lambda r: (r.start, r.path)):
+        identity = r.tube, r.zone, r.recipe, r.start, r.step
+        if identity not in seen:
+            clean.append(r)
+            seen.add(identity)
+    return clean, issues
