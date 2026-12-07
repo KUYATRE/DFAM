@@ -82,6 +82,11 @@ def evaluate_window(sec, tc, mv, power, neighbors, a, b, cfg, bad_intervals, abo
         return None, "Abort 이전 분석창 미확보"
     if any(lo <= end and hi >= entry for lo, hi in bad_intervals):
         return None, "중복·역순 또는 누락 타임스탬프"
+    if b < len(sec) and sec[b] <= end:
+        if not np.isfinite(mv[b]):
+            return None, "MV 결측"
+        if not 0 <= mv[b] <= 100:
+            return None, "MV 범위 이상값"
     if sec[-1] < end or (b < len(sec) and sec[b] <= end):
         return None, "MV 유지시간 부족 또는 범위 이탈"
     first = int(np.searchsorted(sec, begin))

@@ -130,6 +130,19 @@ class Diagnostics(unittest.TestCase):
                 self.assertIn(reason, r.quality)
                 self.assertIsNone(r.rate)
 
+    def test_mv_quality_blocks_training_even_with_another_valid_window(self):
+        for bad, reason in ((np.nan, "MV 결측"), (110, "MV 범위 이상값")):
+            with self.subTest(reason=reason):
+                day = trace(4, repeats=2)
+                day.loc[25, "ZONE1(MV)"] = bad
+                row = self.rows(day, "quality.csv")[0]
+                self.assertEqual(len(row.windows), 1)
+                self.assertIn(reason, [why for _, _, why in row.exclusions])
+                good = self.series(4)
+                diagnosis = assess([*good, row], self.db, self.root, self.cfg)[-1]
+                self.assertIsNone(diagnosis.reference)
+                self.assertIn("4개 / 최소 5개", diagnosis.evidence)
+
     def test_bad_timestamps_only_invalidate_affected_episode(self):
         for corruption in ("duplicate", "reverse", "missing"):
             df = trace(repeats=2)
@@ -206,7 +219,9 @@ class Diagnostics(unittest.TestCase):
                 (str(self.root), "T1", "ZONE1", json.dumps(source)),
             )
         self.assertEqual(previous_approvals(self.db, self.root, rows), list(range(5)))
-        self.assertEqual(assess(rows, self.db, self.root, self.cfg)[-1].state, HOLD)
+        auto = assess(rows, self.db, self.root, self.cfg)[-1]
+        self.assertEqual(auto.state, SUSPECT)
+        self.assertEqual(auto.baseline["origin"], "자동 생성")
         old = register(self.db, self.root, rows[:5], self.cfg, "before")
         add_replacement(self.db, self.root, "T1", "ZONE1", rows[6].start, "service")
         rows = self.series(13)
@@ -252,6 +267,55 @@ class UiTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication([])
+
+    def test_automatic_baseline_editor_replays_only_selected_zone(self):
+        from PySide6.QtCore import Qt
+
+        from heater_reference_dialog import ReferenceDialog
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            for day in range(8):
+                frame = trace(day, 18 if day < 5 else 10)
+                frame["ZONE2(Spike)"] = frame["ZONE1(Spike)"]
+                frame["ZONE2(MV)"] = frame["ZONE1(MV)"]
+                frame.to_csv(root / f"run{day}.csv", index=False)
+            dlg = HeaterLifeDialog(root, database=root / "test.sqlite")
+            until = monotonic() + 15
+            while dlg.worker and monotonic() < until:
+                QTest.qWait(20)
+            self.assertEqual(len(dlg.locations), 2)
+            dlg.open_location()
+            zone = dlg.selected.row.zone
+            unaffected = [a for a in dlg.items if a.row.zone != zone]
+
+            def edit(dialog):
+                dialog.edit.item(0, 0).setCheckState(Qt.Unchecked)
+                dialog.edit.item(5, 0).setCheckState(Qt.Checked)
+                dialog.commit()
+                return dialog.result()
+
+            with (
+                patch.object(ReferenceDialog, "exec", edit),
+                patch("heater_life_dialog.assess", wraps=assess) as replay,
+            ):
+                dlg.manage_reference(1)
+            self.assertEqual(replay.call_count, 1)
+            self.assertEqual({r.zone for r in replay.call_args.args[0]}, {zone})
+            self.assertTrue(all(any(x is a for x in dlg.items) for a in unaffected))
+            self.assertEqual(dlg.selected.reference["origin"], "수동 수정")
+
+            def go_to_raw(dialog):
+                dialog.open_source(0)
+                return dialog.result()
+
+            with patch.object(ReferenceDialog, "exec", go_to_raw):
+                dlg.manage_reference(0)
+            self.assertEqual(dlg.graph_tabs.currentIndex(), 1)
+            self.assertEqual(dlg.selected.row.start, min(dlg.selected.reference["starts"]))
+            self.assertIn("Spike TC", [s.name() for s in dlg.raw.chart().series()])
+            dlg.reject()
+            dlg.deleteLater()
 
     def test_reopen_after_reference_registration_shows_one_suspected_zone(self):
         with TemporaryDirectory() as tmp:

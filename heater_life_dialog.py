@@ -11,24 +11,18 @@ from PySide6.QtCharts import QChart, QChartView
 from PySide6.QtCore import QDateTime, QObject, QStandardPaths, Qt, QThreadPool, Signal
 from PySide6.QtGui import QPainter
 from PySide6.QtWidgets import (
-    QAbstractItemView,
     QDateTimeEdit,
     QDialog,
     QFormLayout,
     QHBoxLayout,
-    QHeaderView,
     QLabel,
     QMessageBox,
     QSplitter,
-    QTableWidgetItem,
-    QTableWidgetSelectionRange,
     QTabWidget,
     QVBoxLayout,
     QWidget,
 )
 from qfluentwidgets import PlainTextEdit as QPlainTextEdit
-from qfluentwidgets import PushButton as QPushButton
-from qfluentwidgets import TableWidget as QTableWidget
 
 from background_work import background_resources
 from fluent_ui import FluentComboBox as QComboBox
@@ -42,47 +36,14 @@ from heater_baseline import (
     add_replacement,
     assess,
     connect,
-    previous_approvals,
-    register,
+    replay_at,
 )
 from heater_charts import reference_duration, trace_chart, trend_chart
 from heater_life import digest, load_trace, scan
+from heater_reference_dialog import ReferenceDialog
+from heater_selection import limit
 from heater_settings import SettingsDialog, dialog_actions, load_settings, save_settings
-
-
-def number(value):
-    return "—" if value is None else f"{value:.2f}"
-
-
-def table(headers, multi=False):
-    t = QTableWidget()
-    t.setColumnCount(len(headers))
-    t.setAlternatingRowColors(True)
-    t.setWordWrap(False)
-    t.setHorizontalHeaderLabels(headers)
-    t.setEditTriggers(QAbstractItemView.NoEditTriggers)
-    t.setSelectionBehavior(QAbstractItemView.SelectRows)
-    t.setSelectionMode(QAbstractItemView.ExtendedSelection if multi else QAbstractItemView.SingleSelection)
-    t.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
-    t.horizontalHeader().setStretchLastSection(True)
-    t.verticalHeader().hide()
-    return t
-
-
-def populate(widget, records):
-    widget.setRowCount(len(records))
-    for i, values in enumerate(records):
-        for j, value in enumerate(values):
-            cell = QTableWidgetItem(str(value))
-            cell.setToolTip(str(value))
-            widget.setItem(i, j, cell)
-
-
-def button(layout, title, fn):
-    b = QPushButton(title)
-    b.clicked.connect(fn)
-    layout.addWidget(b)
-    return b
+from heater_widgets import button, number, populate, table
 
 
 class HeaterScan(QObject):
@@ -122,7 +83,14 @@ class HeaterScan(QObject):
                     results = cached[1]
                 else:
                     results = assess(rows, db, self.root, self.cfg)
-                    HeaterScan.snapshot = signature, results
+                    # First-open automatic creation can change the revision during assess().
+                    revisions = (
+                        db.execute(
+                            "SELECT max(id) FROM spike_baselines WHERE root=?", (str(self.root),)
+                        ).fetchone()[0],
+                        revisions[1],
+                    )
+                    HeaterScan.snapshot = (*signature[:3], revisions, signature[4]), results
             error = ""
         except Exception as exc:  # noqa: BLE001 - propagate worker failures to the dialog.
             results, issues, error = [], [], str(exc)
@@ -223,8 +191,8 @@ class HeaterLifeDialog(QDialog):
         self.evidence.setWordWrap(True)
         pane.addWidget(self.evidence)
         bar = QHBoxLayout()
-        self.register_btn = button(bar, "선택 Run을 검증 정상 기준으로 등록", self.register_selected)
-        button(bar, "이전 승인 Run 선택", self.select_approved)
+        button(bar, "선정 근거", lambda: self.manage_reference(0))
+        self.register_btn = button(bar, "기준선 수정", lambda: self.manage_reference(1))
         button(bar, "제외 구간", self.show_exclusions)
         button(bar, "Heater 교체 등록", self.replacement)
         button(bar, "기준선·교체·판정 이력", self.show_archive)
@@ -293,7 +261,9 @@ class HeaterLifeDialog(QDialog):
         idx = self.over.currentRow()
         if idx < 0:
             return
-        chosen = self.locations[idx]
+        self.open_details(self.locations[idx])
+
+    def open_details(self, chosen):
         self.selected = chosen
         r = chosen.row
         grouped = {}
@@ -348,7 +318,18 @@ class HeaterLifeDialog(QDialog):
         r = a.row
         base = a.baseline
         label = f"기준 #{base['id']} {base['label']} (n={base['n']})" if base else "적용 기준선 없음"
-        abort = " · Abort Run (정상 승인 제외)" if r.aborted else ""
+        if ref := a.reference:
+            total = ref["audit"].get("total")
+            label = (
+                f"{ref['origin']} #{ref['id']} · {r.condition()} · 사용 기간 {a.period} · "
+                + (f"유효 {total} Run 중 " if total is not None else "")
+                + f"{ref['n']} Run 선정 · "
+                f"{min(ref['starts'])} ~ {max(ref['starts'])} · 기준 {ref['stats']['rate']['center']:.2f} · "
+                f"변동폭 {ref['stats']['rate']['spread']:.2f} · 허용폭 {limit(ref['stats'], self.cfg):.2f}°C/min · "
+                f"{ref['effective']} 이후 적용"
+                + (f" · 당시 적용 #{base['id']}" if base and base["id"] != ref["id"] else "")
+            )
+        abort = " · Abort Run (기준선 후보 제외)" if r.aborted else ""
         inspection = "\n현장 점검 항목 · Heater 소자, 전력 계통, Spike TC 측정 상태" if a.state == SUSPECT else ""
         self.evidence.setText(
             f"{r.path} · {a.state} · {a.evidence}{abort}\n{label} · 유효창 {len(r.windows)}개 · "
@@ -433,23 +414,47 @@ class HeaterLifeDialog(QDialog):
             save_settings(self.root, self.cfg)
             self.load()
 
-    def register_selected(self):
-        rows = [self.history[i.row()].row for i in self.runs.selectionModel().selectedRows()]
-        dlg = QDialog(self)
-        dlg.setWindowTitle("선택한 Run 정상 승인")
-        form = QFormLayout(dlg)
-        name = QLineEdit()
-        form.addRow(f"선택한 {len(rows)} Run의 기준선 이름", name)
-        form.addRow(dialog_actions(dlg))
-        if dlg.exec():
-            label = name.text()
-            try:
-                with closing(connect(self.db_path)) as db:
-                    register(db, self.root, rows, self.cfg, label)
-            except (ValueError, sqlite3.Error) as exc:
-                QMessageBox.warning(self, "기준선 등록", str(exc))
+    def manage_reference(self, tab):
+        if not self.selected:
+            return
+        focus = self.selected
+        if focus.row.level is None:
+            QMessageBox.information(self, "기준선", focus.evidence)
+            return
+        location = [a.row for a in self.items if (a.row.tube, a.row.zone) == (focus.row.tube, focus.row.zone)]
+        with closing(connect(self.db_path)) as db:
+            dialog = ReferenceDialog(db, self.root, location, focus, self.cfg, tab, self)
+            if not dialog.exec():
                 return
-            self.load()
+            if dialog.raw_source:
+                match = next(
+                    (a for a in self.history if (a.row.start, a.row.path, a.row.stamp) == dialog.raw_source), None
+                )
+                if match:
+                    self.runs.setCurrentCell(self.history.index(match), 0)
+                    self.graph_tabs.setCurrentIndex(1)
+                return
+            scope = (focus.row.group(), focus.epoch)
+            replay = assess(dialog.pool.rows, db, self.root, self.cfg, automatic=False, scope=scope)
+        updated = {(a.row.path, a.row.group()): a for a in replay if (a.row.group(), a.epoch) == scope}
+        previous_items = self.items
+        self.items = [updated.get((a.row.path, a.row.group()), a) for a in self.items]
+        cached = HeaterScan.snapshot
+        if cached and cached[1] is previous_items:
+            with closing(connect(self.db_path)) as db:
+                old_version, old_epoch = cached[0][3]
+                new_count, new_version = db.execute(
+                    "SELECT count(*),max(id) FROM spike_baselines WHERE root=? AND id>?",
+                    (str(self.root), old_version or 0),
+                ).fetchone()
+                latest_epoch = db.execute(
+                    "SELECT max(id) FROM heater_replacements WHERE root=?", (str(self.root),)
+                ).fetchone()[0]
+            if new_count == 1 and old_epoch == latest_epoch:
+                HeaterScan.snapshot = (*cached[0][:3], (new_version, latest_epoch), cached[0][4]), self.items
+        self.overview()
+        self.open_details(updated[(focus.row.path, scope[0])])
+        self.status.setText(f"기준선 반영 · 해당 비교 조건의 {len(updated)} Run 재평가")
 
     def replacement(self):
         if not self.selected:
@@ -476,16 +481,6 @@ class HeaterLifeDialog(QDialog):
                 return
             self.load()
 
-    def select_approved(self):
-        with closing(connect(self.db_path)) as db:
-            indices = previous_approvals(db, self.root, [a.row for a in self.history])
-        self.runs.clearSelection()
-        for i in indices:
-            self.runs.setRangeSelected(QTableWidgetSelectionRange(i, 0, i, self.runs.columnCount() - 1), True)
-        self.status.setText(
-            f"같은 위치의 v3.20 승인 원본 중 현재 조건에 유효한 {len(indices)} Run 선택 · 검토 후 새 기준으로 등록하세요."
-        )
-
     def show_exclusions(self):
         if self.selected:
             self.show_text(
@@ -508,6 +503,18 @@ class HeaterLifeDialog(QDialog):
                 "SELECT * FROM heater_replacements WHERE root=? AND tube=? AND zone=? ORDER BY at", key
             ):
                 lines.append(f"#{e['id']}   {e['at']}   {e['reason']}")
+            scope = [a.row for a in self.items if (a.row.tube, a.row.zone) == (r.tube, r.zone)]
+            past = next(
+                (
+                    a
+                    for a in replay_at(scope, db, self.root, self.cfg, r.end)
+                    if a.row.path == r.path and a.row.group() == r.group()
+                ),
+                None,
+            )
+            if past:
+                lines.append(f"\n선택 Run 종료 시점 재현 · {r.end}까지의 자료 · 현재 판정 설정")
+                lines.append(f"{past.state} · {past.evidence}")
             lines.append("\n선택한 운전 조건의 기준선 · 교체 전후 비교")
             for b in db.execute(
                 "SELECT * FROM spike_baselines WHERE root=? AND tube=? AND zone=? AND grp=? ORDER BY effective",

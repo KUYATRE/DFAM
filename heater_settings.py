@@ -62,7 +62,11 @@ FIELDS = (
     ("max_tc_jump", "허용 Spike 변화 (°C/s)", 0.01, 1000),
     ("cold_idle_hours", "냉간 추정 휴지시간 (시간, 0 해제)", 0, 10000),
     ("neighbor_width", "인접 평균 MV 대역 폭 (%p, 0 해제)", 0, 100),
-    ("min_samples", "최소 승인 정상 Run 수", 2, 10000),
+    ("min_samples", "기준선 최소 Run 수 / 자동 후보 길이", 2, 10000),
+    ("stable_range", "후보 최대 상승률 범위 (°C/min)", 0.01, 500),
+    ("stable_decline", "허용 하락 기울기 (°C/min/Run)", 0, 100),
+    ("age_weight", "초기 운전 시점 가중치", 0, 100),
+    ("speed_weight", "상승률 가중치", 0, 100),
     ("alpha", "EWMA 가중치", 0.01, 1),
     ("consecutive", "이상 의심 연속 Run 수", 2, 100),
     ("sigma", "정상 변동폭 배수", 0.1, 20),
@@ -100,6 +104,9 @@ class SettingsDialog(QDialog):
         rules_page = QWidget()
         rules = QFormLayout(rules_page)
         tabs.addTab(rules_page, "비교 조건·기준선")
+        selection_page = QWidget()
+        selection_form = QFormLayout(selection_page)
+        tabs.addTab(selection_page, "자동 선정")
         self.split_recipe = CheckBox("Recipe별 기준 분리")
         self.split_recipe.setChecked(cfg.split_recipe)
         rules.addRow(self.split_recipe)
@@ -110,7 +117,9 @@ class SettingsDialog(QDialog):
             box.setRange(low, high)
             box.setValue(value)
             (
-                rules
+                selection_form
+                if key in ("stable_range", "stable_decline", "age_weight", "speed_weight")
+                else rules
                 if key
                 in (
                     "cold_idle_hours",
@@ -223,6 +232,8 @@ class SettingsDialog(QDialog):
                 raise ValueError("MV 수준은 0 초과 100 이하입니다.")
             if any(b - a <= 2 * cfg.tolerance for a, b in zip(cfg.levels, cfg.levels[1:])):
                 raise ValueError("MV 허용 범위가 겹치지 않게 지정하세요.")
+            if cfg.age_weight + cfg.speed_weight <= 0:
+                raise ValueError("자동 선정 가중치 중 하나 이상은 0보다 커야 합니다.")
             if cfg.tc_min >= cfg.tc_max:
                 raise ValueError("Spike TC 상한이 하한보다 높아야 합니다.")
             if cfg.ref_low >= cfg.ref_high:

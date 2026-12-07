@@ -1,7 +1,7 @@
 """Trend and time-aligned process evidence for a selected heating window."""
 
 import numpy as np
-from PySide6.QtCharts import QChart, QLineSeries, QValueAxis
+from PySide6.QtCharts import QChart, QLineSeries, QScatterSeries, QValueAxis
 from PySide6.QtCore import QPointF, Qt
 from PySide6.QtGui import QColor, QPen
 
@@ -65,6 +65,25 @@ def trend_chart(items, metric, selected):
                     chart.legend().markers()[-1].setVisible(False)
                 segment = []
                 shown = True
+    selected_points = []
+    applied = set()
+    for i, a in enumerate(items, 1):
+        ref = a.reference
+        value = getattr(a.row, metric)
+        if ref and a.row.start in ref["starts"] and value is not None:
+            selected_points.append(QPointF(i, float(value)))
+        if ref and a.baseline and a.baseline["id"] == ref["id"] and ref["id"] not in applied:
+            add_line(chart, x, y, f"적용 시작 #{ref['id']}", "#855b15", [(i, lo - pad), (i, hi + pad)], dashed=True)
+            applied.add(ref["id"])
+    if selected_points:
+        points = QScatterSeries()
+        points.setName("기준선 선정 Run")
+        points.setMarkerSize(9)
+        points.setColor(QColor("#087647"))
+        points.replace(selected_points)
+        chart.addSeries(points)
+        points.attachAxis(x)
+        points.attachAxis(y)
     if selected in items:
         n = items.index(selected) + 1
         add_line(chart, x, y, "선택 Run", "#586777", [(n, lo - pad), (n, hi + pad)], dashed=True)

@@ -31,6 +31,10 @@ class Settings:
     ref_low: float = 700.0
     ref_high: float = 730.0
     cold_idle_hours: float = 0.0
+    stable_range: float = 1.5
+    stable_decline: float = 0.15
+    age_weight: float = 1.0
+    speed_weight: float = 1.0
     min_samples: int = 5
     alpha: float = 0.30
     consecutive: int = 3
@@ -43,6 +47,7 @@ class Settings:
     def extraction(self, tube, path):
         return digest(
             [
+                "mv-quality-v1",
                 self.protocol(),
                 self.mappings.get(tube, {}) if tube else self.mappings,
                 self.conditions.get(str(path), ""),
