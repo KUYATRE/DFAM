@@ -12,33 +12,42 @@ from PySide6.QtCore import QDateTime, QObject, QStandardPaths, Qt, QThreadPool, 
 from PySide6.QtGui import QPainter
 from PySide6.QtWidgets import (
     QAbstractItemView,
-    QComboBox,
     QDateTimeEdit,
     QDialog,
-    QDialogButtonBox,
     QFormLayout,
     QHBoxLayout,
     QHeaderView,
-    QInputDialog,
     QLabel,
-    QLineEdit,
     QMessageBox,
-    QPlainTextEdit,
-    QPushButton,
     QSplitter,
-    QTableWidget,
     QTableWidgetItem,
+    QTableWidgetSelectionRange,
     QTabWidget,
     QVBoxLayout,
     QWidget,
 )
+from qfluentwidgets import PlainTextEdit as QPlainTextEdit
+from qfluentwidgets import PushButton as QPushButton
+from qfluentwidgets import TableWidget as QTableWidget
 
 from background_work import background_resources
+from fluent_ui import FluentComboBox as QComboBox
+from fluent_ui import FluentLineEdit as QLineEdit
 from gas_usage_cache import source_stamp
-from heater_baseline import CAUTION, HOLD, METRICS, NORMAL, SUSPECT, add_replacement, assess, connect, register
-from heater_charts import trace_chart, trend_chart
+from heater_baseline import (
+    HOLD,
+    METRICS,
+    NORMAL,
+    SUSPECT,
+    add_replacement,
+    assess,
+    connect,
+    previous_approvals,
+    register,
+)
+from heater_charts import reference_duration, trace_chart, trend_chart
 from heater_life import digest, load_trace, scan
-from heater_settings import SettingsDialog, load_settings, save_settings
+from heater_settings import SettingsDialog, dialog_actions, load_settings, save_settings
 
 
 def number(value):
@@ -46,7 +55,10 @@ def number(value):
 
 
 def table(headers, multi=False):
-    t = QTableWidget(0, len(headers))
+    t = QTableWidget()
+    t.setColumnCount(len(headers))
+    t.setAlternatingRowColors(True)
+    t.setWordWrap(False)
     t.setHorizontalHeaderLabels(headers)
     t.setEditTriggers(QAbstractItemView.NoEditTriggers)
     t.setSelectionBehavior(QAbstractItemView.SelectRows)
@@ -96,7 +108,7 @@ class HeaterScan(QObject):
                     return
                 revisions = tuple(
                     db.execute("SELECT max(id) FROM " + name + " WHERE root=?", (str(self.root),)).fetchone()[0]
-                    for name in ("heater_baselines", "heater_replacements")
+                    for name in ("spike_baselines", "heater_replacements")
                 )
                 signature = (
                     self.root,
@@ -162,7 +174,7 @@ class HeaterLifeDialog(QDialog):
         pane = QVBoxLayout(overview)
         self.summary = QLabel()
         pane.addWidget(self.summary)
-        self.over = table(["Tube", "Zone", "최근 Run", "Recipe · Step", "상태", "판정 근거"])
+        self.over = table(["Tube", "Zone", "최근 Run", "MV · 초기 열 조건", "상태", "판정 근거"])
         pane.addWidget(self.over)
         self.over.cellDoubleClicked.connect(self.open_location)
         button(pane, "선택 위치 상세보기", self.open_location)
@@ -174,7 +186,9 @@ class HeaterLifeDialog(QDialog):
         pane.addWidget(self.group)
         split = QSplitter(Qt.Vertical)
         pane.addWidget(split)
-        self.runs = table(["Run 시작", "교체 구분", "상태", "평균 MV (%)", "도달시간 (s)", "판정 근거"], True)
+        self.runs = table(
+            ["Run 시작", "교체 구분", "상태", "Spike 기울기 (°C/min)", "하락 EWMA (°C/min)", "판정 근거"], True
+        )
         self.runs.currentCellChanged.connect(self.select_run)
         split.addWidget(self.runs)
         self.graph_tabs = QTabWidget()
@@ -192,7 +206,15 @@ class HeaterLifeDialog(QDialog):
         self.graph_tabs.addTab(graph_page, "최근 Run 추이")
         self.raw = QChartView()
         self.raw.setRenderHint(QPainter.Antialiasing)
-        self.graph_tabs.addTab(self.raw, "실제 PV · SV · MV")
+        raw_page = QWidget()
+        raw_layout = QVBoxLayout(raw_page)
+        self.window_choice = QComboBox()
+        self.window_choice.currentIndexChanged.connect(self.draw_graph)
+        raw_layout.addWidget(self.window_choice)
+        raw_layout.addWidget(self.raw)
+        self.reference = QLabel()
+        raw_layout.addWidget(self.reference)
+        self.graph_tabs.addTab(raw_page, "Spike TC · MV 분석창")
         self.metrics = table(["지표", "현재값", "정상 중심값", "편차", "정상 변동폭", "EWMA", "판정 편차 기준"])
         self.graph_tabs.addTab(self.metrics, "기준값과 편차")
         self.graph_tabs.currentChanged.connect(self.draw_graph)
@@ -202,6 +224,8 @@ class HeaterLifeDialog(QDialog):
         pane.addWidget(self.evidence)
         bar = QHBoxLayout()
         self.register_btn = button(bar, "선택 Run을 검증 정상 기준으로 등록", self.register_selected)
+        button(bar, "이전 승인 Run 선택", self.select_approved)
+        button(bar, "제외 구간", self.show_exclusions)
         button(bar, "Heater 교체 등록", self.replacement)
         button(bar, "기준선·교체·판정 이력", self.show_archive)
         pane.addLayout(bar)
@@ -233,7 +257,7 @@ class HeaterLifeDialog(QDialog):
         self.selected = self.trace_key = self.trace = None
         self.status.setText(
             error
-            or f"시범 판정 기준 · PV {self.cfg.low:g}~{self.cfg.high:g} °C · 정상 최소 {self.cfg.min_samples} Run · EWMA {self.cfg.alpha:g} · {self.cfg.consecutive}회 연속"
+            or f"시범 판정 기준 · MV 진입 후 {self.cfg.delay:g}초 지연 · {self.cfg.window:g}초 Spike TC 응답 · 정상 최소 {self.cfg.min_samples} Run · EWMA {self.cfg.alpha:g} · {self.cfg.consecutive}회 연속"
         )
         self.overview()
         if error:
@@ -243,7 +267,7 @@ class HeaterLifeDialog(QDialog):
         self.tabs.setTabEnabled(1, False)
         self.tabs.setCurrentIndex(0)
         self.selected = None
-        rank = {SUSPECT: 3, CAUTION: 2, HOLD: 1, NORMAL: 0}
+        rank = {SUSPECT: 2, NORMAL: 1, HOLD: 0}
         locations = {}
         for a in self.items:
             r = a.row
@@ -256,14 +280,11 @@ class HeaterLifeDialog(QDialog):
         self.locations = sorted(locations.values(), key=lambda a: (-rank[a.state], a.row.tube, a.row.zone))
         counts = Counter(a.state for a in self.locations)
         self.summary.setText(
-            f"가열 성능 저하 의심 {counts[SUSPECT]}개   ·   출력 여유 감소 주의 {counts[CAUTION]}개   ·   정상 {counts[NORMAL]}개   ·   판정 보류 {counts[HOLD]}개"
+            f"{SUSPECT} {counts[SUSPECT]}개   ·   정상 {counts[NORMAL]}개   ·   판정 보류 {counts[HOLD]}개"
         )
         populate(
             self.over,
-            [
-                (a.row.tube, a.row.zone, a.row.start, a.row.recipe + " · " + a.row.step, a.state, a.evidence)
-                for a in self.locations
-            ],
+            [(a.row.tube, a.row.zone, a.row.start, a.row.condition(), a.state, a.evidence) for a in self.locations],
         )
         if self.locations:
             self.over.selectRow(0)
@@ -285,7 +306,7 @@ class HeaterLifeDialog(QDialog):
         for key, items in grouped.items():
             v = items[-1].row
             self.group.addItem(
-                f"{v.tube} · {v.zone} · {v.recipe or 'Recipe 미확인'} · {v.step} · {v.mode} · {v.low:g}~{v.high:g} °C · 상한 {number(v.cap)}%",
+                f"{v.tube} · {v.zone} · {v.condition()}",
                 key,
             )
         self.group.setCurrentIndex(self.group.findData(r.group()))
@@ -307,8 +328,8 @@ class HeaterLifeDialog(QDialog):
                     a.row.start,
                     f"교체 #{a.epoch}" if a.epoch else "최초",
                     a.state,
-                    number(a.row.mv),
-                    number(a.row.duration),
+                    number(a.row.rate),
+                    number(a.ewma.get("rate")),
                     a.evidence,
                 )
                 for a in self.history
@@ -327,11 +348,21 @@ class HeaterLifeDialog(QDialog):
         r = a.row
         base = a.baseline
         label = f"기준 #{base['id']} {base['label']} (n={base['n']})" if base else "적용 기준선 없음"
-        cap = f"{r.cap:g}% ({r.cap_source})" if r.cap is not None else "판정 보류"
-        power = " · Zone 실측 전력 태그 또는 유효 측정값 없음" if r.power is None else ""
+        abort = " · Abort Run (정상 승인 제외)" if r.aborted else ""
+        inspection = "\n현장 점검 항목 · Heater 소자, 전력 계통, Spike TC 측정 상태" if a.state == SUSPECT else ""
         self.evidence.setText(
-            f"{r.path} · {r.zone} · {a.state} · {a.evidence}\n{label} · 상한 {cap} · 직전 Run 후 {number(r.idle_hours)}시간{power}"
+            f"{r.path} · {a.state} · {a.evidence}{abort}\n{label} · 유효창 {len(r.windows)}개 · "
+            f"직전 Run 이후 {number(r.idle_hours)}시간{inspection}"
         )
+        self.window_choice.blockSignals(True)
+        self.window_choice.clear()
+        for win in r.windows:
+            self.window_choice.addItem(
+                f"{win['begin']:g}~{win['end']:g}초 · 시작 {win['tc']:.2f}°C · "
+                f"MV {win['mv_min']:g}~{win['mv_max']:g}% · {win['rate']:.2f}°C/min · {win['count']}샘플 · "
+                f"전력 {number(win['power'])} kW · 인접 MV {number(win['neighbor_mv'])}%"
+            )
+        self.window_choice.blockSignals(False)
         records = []
         for k, label in METRICS.items():
             value = getattr(r, k)
@@ -368,10 +399,14 @@ class HeaterLifeDialog(QDialog):
                     self.trace_key = key
                 if r.stamp not in (digest([stamp, True]), digest([stamp, False])):
                     raise ValueError("분석 이후 원본 변경 · 새로 고침 필요")
-                chart = trace_chart(self.trace, r, self.cfg.max_gap)
+                i = self.window_choice.currentIndex()
+                window = r.windows[i] if i >= 0 else None
+                chart = trace_chart(self.trace, r, self.cfg.max_gap, window)
+                self.reference.setText(reference_duration(self.trace, r, window, self.cfg))
             except (OSError, ValueError) as exc:
                 chart = QChart()
                 chart.setTitle(str(exc))
+                self.reference.clear()
             self.set_chart(self.raw, chart)
 
     @staticmethod
@@ -400,10 +435,14 @@ class HeaterLifeDialog(QDialog):
 
     def register_selected(self):
         rows = [self.history[i.row()].row for i in self.runs.selectionModel().selectedRows()]
-        label, ok = QInputDialog.getText(
-            self, "검증 정상 Run 등록", f"선택한 {len(rows)}개 Run을 정상으로 확인한 뒤 기준선 이름을 입력하세요."
-        )
-        if ok:
+        dlg = QDialog(self)
+        dlg.setWindowTitle("선택한 Run 정상 승인")
+        form = QFormLayout(dlg)
+        name = QLineEdit()
+        form.addRow(f"선택한 {len(rows)} Run의 기준선 이름", name)
+        form.addRow(dialog_actions(dlg))
+        if dlg.exec():
+            label = name.text()
             try:
                 with closing(connect(self.db_path)) as db:
                     register(db, self.root, rows, self.cfg, label)
@@ -425,10 +464,7 @@ class HeaterLifeDialog(QDialog):
         reason = QLineEdit()
         form.addRow("교체 시각", at)
         form.addRow("교체 사유", reason)
-        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
-        buttons.accepted.connect(dlg.accept)
-        buttons.rejected.connect(dlg.reject)
-        form.addRow(buttons)
+        form.addRow(dialog_actions(dlg))
         if dlg.exec():
             try:
                 with closing(connect(self.db_path)) as db:
@@ -439,6 +475,27 @@ class HeaterLifeDialog(QDialog):
                 QMessageBox.warning(self, "교체 기록", str(exc))
                 return
             self.load()
+
+    def select_approved(self):
+        with closing(connect(self.db_path)) as db:
+            indices = previous_approvals(db, self.root, [a.row for a in self.history])
+        self.runs.clearSelection()
+        for i in indices:
+            self.runs.setRangeSelected(QTableWidgetSelectionRange(i, 0, i, self.runs.columnCount() - 1), True)
+        self.status.setText(
+            f"같은 위치의 v3.20 승인 원본 중 현재 조건에 유효한 {len(indices)} Run 선택 · 검토 후 새 기준으로 등록하세요."
+        )
+
+    def show_exclusions(self):
+        if self.selected:
+            self.show_text(
+                "Run 제외 구간",
+                [
+                    f"MV 진입 {sec:g}초 · {level:g}% · {reason}"
+                    for sec, level, reason in self.selected.row.exclusions
+                ]
+                or [self.selected.row.quality or "제외 구간 없음"],
+            )
 
     def show_archive(self):
         if not self.selected:
@@ -453,7 +510,7 @@ class HeaterLifeDialog(QDialog):
                 lines.append(f"#{e['id']}   {e['at']}   {e['reason']}")
             lines.append("\n선택한 운전 조건의 기준선 · 교체 전후 비교")
             for b in db.execute(
-                "SELECT * FROM heater_baselines WHERE root=? AND tube=? AND zone=? AND grp=? ORDER BY effective",
+                "SELECT * FROM spike_baselines WHERE root=? AND tube=? AND zone=? AND grp=? ORDER BY effective",
                 (*key, r.group()),
             ):
                 lines.append(
@@ -466,12 +523,26 @@ class HeaterLifeDialog(QDialog):
                 lines.extend("  " + v["path"] for v in json.loads(b["sources"]))
             lines.append("\n위치별 판정 이력 (최근 평가 시각순)")
             for h in db.execute(
-                "SELECT start,saved,baseline,state,evidence,epoch FROM heater_history WHERE root=? AND tube=? AND zone=? ORDER BY saved DESC,start DESC",
+                "SELECT start,saved,baseline,state,evidence,epoch FROM spike_history WHERE root=? AND tube=? AND zone=? ORDER BY saved DESC,start DESC",
                 key,
             ):
                 lines.append(
                     f"{h['start']} · 평가 {h['saved']} · 교체 #{h['epoch']} · 기준 {h['baseline'] or '—'} · {h['state']} · {h['evidence']}"
                 )
+            lines.append("\nv3.20 PV·평균 MV 기준선과 과거 판정")
+            for b in db.execute(
+                "SELECT * FROM heater_baselines WHERE root=? AND tube=? AND zone=? ORDER BY effective", key
+            ):
+                stats = json.loads(b["stats"])
+                lines.append(
+                    f"#{b['id']} {b['label']} · {b['effective']} · n={b['n']} · "
+                    f"평균 MV {number(stats.get('mv', {}).get('center'))}% · 도달시간 {number(stats.get('duration', {}).get('center'))}초"
+                )
+            for h in db.execute(
+                "SELECT start,state,evidence FROM heater_history WHERE root=? AND tube=? AND zone=? ORDER BY start DESC",
+                key,
+            ):
+                lines.append(f"{h['start']} · {h['state']} · {h['evidence']}")
         self.show_text("교체·정상 기준선·판정 이력", lines)
 
     def show_text(self, title, lines):

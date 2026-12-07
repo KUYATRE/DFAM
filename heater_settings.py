@@ -7,32 +7,41 @@ from dataclasses import asdict
 from PySide6.QtCore import QSettings
 from PySide6.QtWidgets import (
     QDialog,
-    QDialogButtonBox,
-    QDoubleSpinBox,
     QFormLayout,
     QHBoxLayout,
     QLabel,
-    QLineEdit,
     QMessageBox,
-    QPushButton,
-    QSpinBox,
-    QTableWidget,
     QTableWidgetItem,
     QTabWidget,
     QVBoxLayout,
     QWidget,
 )
+from qfluentwidgets import CheckBox, PrimaryPushButton
+from qfluentwidgets import DoubleSpinBox as QDoubleSpinBox
+from qfluentwidgets import PushButton as QPushButton
+from qfluentwidgets import SpinBox as QSpinBox
+from qfluentwidgets import TableWidget as QTableWidget
 
+from fluent_ui import FluentLineEdit as QLineEdit
 from heater_life import Settings, digest
 
 
 def settings_key(root):
-    return "heater_diagnostics/" + digest(str(root))
+    return "heater_spike_diagnostics/" + digest(str(root))
 
 
 def load_settings(root):
     try:
-        return Settings(**json.loads(QSettings("DFAM", "LogPlotter").value(settings_key(root), "{}")))
+        prefs = QSettings("DFAM", "LogPlotter")
+        saved = prefs.value(settings_key(root))
+        if saved:
+            return Settings(**json.loads(saved))
+        old = json.loads(prefs.value("heater_diagnostics/" + digest(str(root)), "{}"))
+        return Settings(
+            ref_low=old.get("low", 700),
+            ref_high=old.get("high", 730),
+            **{key: old[key] for key in ("mappings", "log_columns", "conditions", "cold_idle_hours") if key in old},
+        )
     except (TypeError, ValueError):
         return Settings()
 
@@ -42,21 +51,36 @@ def save_settings(root, cfg):
 
 
 FIELDS = (
-    ("low", "구간 시작 PV (°C)", -273, 3000),
-    ("high", "구간 목표 PV (°C)", -272, 3000),
-    ("max_gap", "허용 샘플 간격 (초)", 0.01, 600),
-    ("near_cap_pct", "상한 근접 기준 (상한의 %)", 1, 100),
-    ("cold_idle_hours", "냉간 추정 최소 휴지시간 (시간, 0은 해제)", 0, 10000),
-    ("min_samples", "정상 기준선 최소 Run 수", 2, 10000),
+    ("tolerance", "MV 허용 편차 (%p)", 0.01, 25),
+    ("delay", "범위 진입 후 지연 (초)", 0, 3600),
+    ("window", "분석창 길이 (초)", 1, 3600),
+    ("min_points", "최소 유효 샘플 수", 2, 10000),
+    ("tc_width", "시작 Spike TC 대역 폭 (°C)", 0.1, 500),
+    ("max_gap", "최대 샘플 간격 (초)", 0.01, 600),
+    ("tc_min", "Spike TC 유효 하한 (°C)", -273, 2999),
+    ("tc_max", "Spike TC 유효 상한 (°C)", -272, 3000),
+    ("max_tc_jump", "허용 Spike 변화 (°C/s)", 0.01, 1000),
+    ("cold_idle_hours", "냉간 추정 휴지시간 (시간, 0 해제)", 0, 10000),
+    ("neighbor_width", "인접 평균 MV 대역 폭 (%p, 0 해제)", 0, 100),
+    ("min_samples", "최소 승인 정상 Run 수", 2, 10000),
     ("alpha", "EWMA 가중치", 0.01, 1),
-    ("consecutive", "주의·의심 연속 Run 수", 2, 100),
+    ("consecutive", "이상 의심 연속 Run 수", 2, 100),
     ("sigma", "정상 변동폭 배수", 0.1, 20),
-    ("mv_delta", "평균 MV 최소 편차 (%p)", 0.01, 100),
-    ("duration_pct", "도달시간 최소 증가 (%)", 0.01, 1000),
-    ("saturation_delta", "상한 근접 비율 최소 편차 (%p)", 0.01, 100),
-    ("lag_delta", "SV−PV 최소 증가 (°C)", 0.01, 1000),
+    ("rate_delta", "최소 하락폭 (°C/min)", 0.01, 500),
+    ("ref_low", "참고 Profile PV 시작 (°C)", -273, 2999),
+    ("ref_high", "참고 Profile PV 목표 (°C)", -272, 3000),
 )
-ROLES = ("pv", "sv", "mv", "cap_tag", "cap", "power", "unit")
+ROLES = ("spike", "mv", "pv", "sv", "power", "unit")
+
+
+def dialog_actions(dialog):
+    bar = QHBoxLayout()
+    bar.addStretch()
+    for cls, text, fn in [(QPushButton, "취소", dialog.reject), (PrimaryPushButton, "확인", dialog.accept)]:
+        b = cls(text)
+        b.clicked.connect(fn)
+        bar.addWidget(b)
+    return bar
 
 
 class SettingsDialog(QDialog):
@@ -65,36 +89,54 @@ class SettingsDialog(QDialog):
         self.setWindowTitle("Heater 진단 설정")
         self.resize(920, 570)
         outer = QVBoxLayout(self)
-        outer.addWidget(
-            QLabel(
-                "현장 검증 전 시범 기준 · 온도 구간과 출력 설정은 해당 설비의 레시피 및 제어기 설정을 확인하세요."
-            )
-        )
+        outer.addWidget(QLabel("현장 검증 전 시범 기준 · MV는 제어기 출력 지령(%)이며 Spike TC는 °C로 연결하세요."))
         tabs = QTabWidget()
         outer.addWidget(tabs)
         form_page = QWidget()
         form = QFormLayout(form_page)
         tabs.addTab(form_page, "구간 및 판정")
+        self.levels = QLineEdit(", ".join(f"{v:g}" for v in cfg.levels))
+        form.addRow("MV 수준 (%, 쉼표로 구분)", self.levels)
+        rules_page = QWidget()
+        rules = QFormLayout(rules_page)
+        tabs.addTab(rules_page, "비교 조건·기준선")
+        self.split_recipe = CheckBox("Recipe별 기준 분리")
+        self.split_recipe.setChecked(cfg.split_recipe)
+        rules.addRow(self.split_recipe)
         self.boxes = {}
         for key, title, low, high in FIELDS:
             value = getattr(cfg, key)
-            box = QSpinBox() if key in ("consecutive", "min_samples") else QDoubleSpinBox()
+            box = QSpinBox() if key in ("consecutive", "min_samples", "min_points") else QDoubleSpinBox()
             box.setRange(low, high)
             box.setValue(value)
-            form.addRow(title, box)
+            (
+                rules
+                if key
+                in (
+                    "cold_idle_hours",
+                    "neighbor_width",
+                    "min_samples",
+                    "alpha",
+                    "consecutive",
+                    "sigma",
+                    "rate_delta",
+                    "ref_low",
+                    "ref_high",
+                )
+                else form
+            ).addRow(title, box)
             self.boxes[key] = box
         self.maps = self.table_tab(
             tabs,
-            "Zone 태그·출력 상한",
-            "Tube에는 현황의 위치명, Zone에는 표시 이름을 입력하세요. 빈 태그는 자동 매핑을 사용합니다. 출력 상한 태그가 등록값보다 우선합니다.",
+            "Zone 태그",
+            "Tube에는 현황의 위치명, Zone에는 표시 이름을 입력하세요. 빈 태그는 자동 매핑을 사용합니다.",
             [
                 "Tube",
                 "Zone",
-                "Profile PV",
-                "SV",
+                "Spike TC (°C)",
                 "MV (%)",
-                "상한 태그 (%)",
-                "등록 상한 (%)",
+                "참고 Profile PV",
+                "참고 SV",
                 "Zone 실측 전력",
                 "전력 단위 W/kW",
             ],
@@ -132,10 +174,7 @@ class SettingsDialog(QDialog):
             self.append(self.conditions, [rel, condition])
         if path and path not in cfg.conditions:
             self.append(self.conditions, [path, ""])
-        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
-        buttons.accepted.connect(self.accept)
-        buttons.rejected.connect(self.reject)
-        outer.addWidget(buttons)
+        outer.addLayout(dialog_actions(self))
 
     def table_tab(self, tabs, title, note, headers):
         page = QWidget()
@@ -143,7 +182,11 @@ class SettingsDialog(QDialog):
         label = QLabel(note)
         label.setWordWrap(True)
         layout.addWidget(label)
-        table = QTableWidget(0, len(headers))
+        table = QTableWidget()
+        table.setColumnCount(len(headers))
+        table.setAlternatingRowColors(True)
+        table.setWordWrap(False)
+        table.verticalHeader().hide()
         table.setHorizontalHeaderLabels(headers)
         table.horizontalHeader().setStretchLastSection(True)
         layout.addWidget(table)
@@ -175,18 +218,22 @@ class SettingsDialog(QDialog):
         cfg = Settings(**{k: box.value() for k, box in self.boxes.items()})
         cfg.log_columns = {key: box.text().strip() for key, box in self.log_columns.items() if box.text().strip()}
         try:
-            if cfg.low >= cfg.high:
-                raise ValueError("목표 PV가 시작 PV보다 높아야 합니다.")
+            cfg.levels = sorted({float(v.strip()) for v in self.levels.text().split(",")})
+            if any(not math.isfinite(v) or not 0 < v <= 100 for v in cfg.levels):
+                raise ValueError("MV 수준은 0 초과 100 이하입니다.")
+            if any(b - a <= 2 * cfg.tolerance for a, b in zip(cfg.levels, cfg.levels[1:])):
+                raise ValueError("MV 허용 범위가 겹치지 않게 지정하세요.")
+            if cfg.tc_min >= cfg.tc_max:
+                raise ValueError("Spike TC 상한이 하한보다 높아야 합니다.")
+            if cfg.ref_low >= cfg.ref_high:
+                raise ValueError("참고 PV 목표가 시작 온도보다 높아야 합니다.")
+            cfg.split_recipe = self.split_recipe.isChecked()
             for tube, zone, *values in self.values(self.maps):
                 spec = {k: v for k, v in zip(ROLES, values) if v}
                 if not spec:
                     continue
                 if not tube or not zone:
                     raise ValueError("매핑할 Tube와 Zone을 입력하세요.")
-                if "cap" in spec:
-                    spec["cap"] = float(spec["cap"])
-                    if not math.isfinite(spec["cap"]) or not 0 < spec["cap"] <= 100:
-                        raise ValueError("등록 상한은 0 초과 100 이하의 백분율입니다.")
                 if spec.get("power") and spec.get("unit") not in ("W", "kW"):
                     raise ValueError("실측 전력 단위를 W 또는 kW로 입력하세요.")
                 zones = cfg.mappings.setdefault(tube, {})

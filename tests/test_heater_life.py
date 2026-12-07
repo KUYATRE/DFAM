@@ -1,342 +1,319 @@
+import json
 import os
 import unittest
-from dataclasses import replace
-from datetime import datetime, timedelta
+from dataclasses import asdict, replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import monotonic
 from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+import numpy as np
 import pandas as pd
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QTableWidgetSelectionRange, QWidget
+from PySide6.QtWidgets import QApplication, QWidget
+from qfluentwidgets import PushButton, Theme, setTheme
 
-from heater_baseline import CAUTION, HOLD, NORMAL, SUSPECT, add_replacement, assess, connect, register
-from heater_life import Ramp, Settings, extract_file, scan, tags_for
+from heater_baseline import HOLD, NORMAL, SUSPECT, add_replacement, assess, connect, previous_approvals, register
+from heater_charts import reference_duration
+from heater_life import Settings, extract_file, load_trace, scan, tags_for
 from heater_life_dialog import HeaterLifeDialog
 from heater_settings import SettingsDialog
+from step_statistics import StepStatisticsDialog
 
 
-def trace():
-    return pd.DataFrame(
+def trace(day=0, rate=18, mv=80, initial=704, repeats=1, with_cap=False):
+    sec = np.arange(repeats * 48)
+    phases = sec % 48
+    frame = pd.DataFrame(
         {
-            "Time": [datetime(2025, 1, 1) + timedelta(seconds=s) for s in [0, 1, 3, 6]],
-            "Recipe Name": ["R"] * 4,
-            "Tube ID": ["T1"] * 4,
-            "Step No": [1] * 4,
-            "Step Name": ["Heat"] * 4,
-            "ZOnE1(Profile)": [690, 700, 720, 750],
-            "ZONE1(SP)": [750] * 4,
-            "ZONE1(MV)": [10, 40, 80, 80],
-            "ZONE1(MVLimit)": [80] * 4,
-            "ZONE1(PowerW)": [2000] * 4,
+            "Time": pd.Timestamp("2025-01-01") + pd.Timedelta(days=day) + pd.to_timedelta(sec, unit="s"),
+            "Tube ID": "T1",
+            "Recipe Name": "A",
+            "Step No": 1,
+            "ZONE1(Spike)": initial + (phases - 11) * rate / 60,
+            "ZONE1(MV)": np.where(phases >= 1, mv, 30),
+            "ZONE1(SP)": 900,
+            "ZONE1(Profile)": 500,
+            "ZONE1(PowerW)": 3000,
         }
     )
+    if with_cap:
+        frame["ZONE1(MVLimit)"] = 100
+    return frame
 
 
-class Extraction(unittest.TestCase):
+class Diagnostics(unittest.TestCase):
     def setUp(self):
-        self.tmp = TemporaryDirectory()
-        self.addCleanup(self.tmp.cleanup)
-        self.root = Path(self.tmp.name)
-        self.path = self.root / "sample.csv"
-
-    def read(self, frame, cfg=None, aborted=False):
-        frame.to_csv(self.path, index=False)
-        return extract_file(self.path, self.path.name, "", None, cfg or Settings(), "stamp", aborted)[0]
-
-    def test_interpolation_weighted_commands_and_energy(self):
-        cfg = Settings(mappings={"T1": {"ZONE1": {"cap": 65}}})
-        r = self.read(trace(), cfg)
-        self.assertTrue(r.eligible(), r.quality)
-        self.assertEqual((r.begin_s, r.end_s, r.duration, r.rate), (1, 4, 3, 600))
-        self.assertAlmostEqual(r.mv, 160 / 3)
-        self.assertEqual(r.cap, 80)
-        self.assertEqual(r.cap_seconds, 1)
-        self.assertAlmostEqual(r.saturation, 100 / 3)
-        self.assertAlmostEqual(r.lag, 35)
-        self.assertAlmostEqual(r.power, 2)
-        self.assertAlmostEqual(r.energy, 2 * 3 / 3600)
-
-    def test_missing_cap_manual_cap_and_missing_optional_power(self):
-        df = trace().drop(columns=["ZONE1(MVLimit)", "ZONE1(PowerW)"])
-        r = self.read(df)
-        self.assertIn("상한", r.quality)
-        self.assertIsNone(r.saturation)
-        self.assertIsNotNone(r.mv)
-        r = self.read(df, Settings(mappings={"T1": {"ZONE1": {"cap": 90}}}))
-        self.assertTrue(r.eligible(), r.quality)
-        self.assertIsNone(r.energy)
-        self.assertEqual(r.saturation, 0)
-
-    def test_partial_and_bad_time_data(self):
-        df = trace()
-        df.loc[3, "ZOnE1(Profile)"] = 725
-        r = self.read(df)
-        self.assertIn("미도달", r.quality)
-        self.assertIsNone(r.duration)
-        self.assertIsNotNone(r.mv)
-        r = self.read(trace(), Settings(max_gap=2))
-        self.assertIn("시간 결측", r.quality)
-        self.assertIsNone(r.duration)
-        self.assertIsNone(r.cap_seconds)
-        df = trace()
-        df.loc[1, "ZONE1(MV)"] = float("nan")
-        r = self.read(df)
-        self.assertIsNone(r.mv)
-        self.assertIsNotNone(r.duration)
-        self.assertFalse(r.eligible())
-        df = trace().iloc[[0, 2, 1, 3]]
-        with self.assertRaisesRegex(ValueError, "역순"):
-            self.read(df)
-
-    def test_abort_unidentified_step_and_recipe(self):
-        self.assertIn("Abort", self.read(trace(), aborted=True).quality)
-        df = trace().drop(columns=["Recipe Name", "Step No", "Step Name"])
-        self.assertIn("식별 실패", self.read(df).quality)
-        df["ZONE1(SP)"] = [700, 710, 730, 750]
-        r = self.read(df)
-        self.assertIn("레시피 미확인", r.quality)
-        cfg = Settings(conditions={"sample.csv": "확인한 공정 A"})
-        r = self.read(df, cfg)
-        self.assertTrue(r.eligible(), r.quality)
-        self.assertEqual(r.recipe, "확인한 공정 A")
-        self.assertIn("SV Ramp", r.step)
-
-    def test_external_air_hold_and_missing_cap_tag(self):
-        df = trace()
-        df["ZOnE1(Profile)"] = [699, 701, 699, 700]
-        df["Step Name"] = "Hold"
-        self.assertIn("식별 실패", self.read(df).quality)
-        df = trace()
-        df["ZONE1(MVLimit)"] = float("nan")
-        r = self.read(df, Settings(mappings={"T1": {"ZONE1": {"cap": 90}}}))
-        self.assertEqual((r.cap, r.cap_source), (90, "사용자 등록"))
-        df["ZONE1(MVLimit)"] = [80, 80, 85, 85]
-        r = self.read(df, Settings(mappings={"T1": {"ZONE1": {"cap": 90}}}))
-        self.assertIn("변경", r.quality)
-        self.assertIsNone(r.saturation)
-
-    def test_history_abort_shift_exclusion_and_idle(self):
-        tube = self.root / "TUBE01"
-        tube.mkdir()
-        first = tube / "TUBE01_R_1_20250101_000006.csv"
-        trace().to_csv(first, index=False)
-        second = tube / "TUBE01_R_2_20250102_000006.csv"
-        df = trace()
-        df["Time"] += pd.Timedelta(days=1)
-        df.to_csv(second, index=False)
-        trace().to_csv(self.root / "TUBE01_250101_0.csv", index=False)
-        h = self.root / "RecipeHistoryLog"
-        (h / "TUBE01").mkdir(parents=True)
-        (h / "TUBE01" / "R_20250101_000006_AB.csv").touch()
-        rows, issues = scan(self.root, Settings(cold_idle_hours=12), None, history_dir=h)
-        self.assertEqual((len(rows), issues), (2, []))
-        self.assertIn("Abort", rows[0].quality)
-        self.assertEqual(rows[1].mode, "냉간 추정")
-        self.assertAlmostEqual(rows[1].idle_hours, 24 - 6 / 3600)
-
-    def test_zone_register_aliases_and_overrides(self):
-        df = trace().rename(columns={"Time": "clock", "Tube ID": "furnace", "Step No": "phase", "ZONE1(MV)": "out"})
-        cfg = Settings(
-            log_columns={"time": "clock", "tubeid": "furnace", "stepno": "phase"},
-            mappings={"T1": {"ZONE1": {"mv": "out"}}},
-        )
-        measured = self.read(df, cfg)
-        self.assertTrue(measured.eligible(), measured.quality)
-        self.assertEqual(measured.tube, "T1")
-        cols = [
-            "RTI1_PTC1",
-            "RTI1_SET POINT Z1",
-            "RTI1_Zone 1의 제어 출력값 (MV %)",
-            "custom",
-            "FN(Profile)",
-            "FN(SP)",
-            "FN(MV)",
-            "N2(SP)",
-        ]
-        _, zones = tags_for(cols, {"ZONE1": {"mv": "custom"}})
-        self.assertEqual(set(zones), {"ZONE1", "FN"})
-        self.assertEqual(zones["ZONE1"]["pv"], cols[0])
-        self.assertEqual(zones["ZONE1"]["mv"], "custom")
-        self.assertEqual(zones["FN"]["sv"], "FN(SP)")
-
-    def test_cache_reopen_change_and_delete(self):
-        db = connect(self.root / "audit.db")
-        self.addCleanup(db.close)
-        trace().to_csv(self.path, index=False)
-        cfg = Settings()
-        r, _ = scan(self.root, cfg, db)
-        db.commit()
-        with patch("heater_life.read_csv", side_effect=AssertionError("unexpected reread")):
-            self.assertEqual(scan(self.root, replace(cfg, alpha=0.8), db)[0], r)
-        df = trace().drop(columns=["ZONE1(MVLimit)"])
-        df.to_csv(self.path, index=False)
-        self.assertIsNone(scan(self.root, cfg, db)[0][0].cap)
-        self.path.unlink()
-        self.assertEqual(scan(self.root, cfg, db)[0], [])
-
-
-def sample(i, **changes):
-    day = datetime(2025, 1, 1) + timedelta(days=i)
-    r = Ramp(
-        path=f"run{i}.csv",
-        tube="T",
-        zone="Z",
-        recipe="R",
-        step="Heat",
-        start=str(day),
-        end=str(day + timedelta(minutes=10)),
-        low=700,
-        high=730,
-        tag_signature="tags",
-        stamp=str(i),
-        reached=True,
-        duration=100.0,
-        rate=18.0,
-        mv=60.0,
-        cap=90.0,
-        saturation=2.0,
-        cap_seconds=2.0,
-        lag=10.0,
-    )
-    return replace(r, **changes)
-
-
-class Judgment(unittest.TestCase):
-    def setUp(self):
-        self.tmp = TemporaryDirectory()
-        self.addCleanup(self.tmp.cleanup)
-        self.root = Path(self.tmp.name)
-        self.db = connect(self.root / "diag.sqlite")
-        self.addCleanup(self.db.close)
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
         self.cfg = Settings()
-        self.training = [sample(i) for i in range(5)]
+        self.db = connect(self.root / "baseline.sqlite")
+        self.addCleanup(self.db.close)
 
-    def score(self, rows):
-        return assess(rows, self.db, self.root, self.cfg)
+    def rows(self, frame, name="run.csv", cfg=None, abort=False):
+        p = self.root / name
+        frame.to_csv(p, index=False)
+        return extract_file(p, p.name, "T1", None, cfg or self.cfg, name, abort)
 
-    def train(self):
-        return register(self.db, self.root, self.training, self.cfg, "검증 정상")
+    def series(self, days=8):
+        return [self.rows(trace(i, 18 if i < 5 else 19 - i, repeats=2), f"r{i}.csv")[0] for i in range(days)]
 
-    def test_fixed_baseline_no_lookahead_and_minimum(self):
-        self.assertTrue(all(a.state == HOLD for a in self.score(self.training)))
+    def test_irregular_regression_exact_window_and_measured_power(self):
+        d = trace().drop(index=[12, 13, 22])
+        d["ZONE1(Spike)"] += np.sin(np.arange(len(d))) * 0.2
+        r = self.rows(d)[0]
+        w = r.windows[0]
+        self.assertEqual((w["entry"], w["begin"], w["end"], w["count"]), (1, 11, 41, 28))
+        sub = d.loc[11:41]
+        seconds = (sub.Time - sub.Time.iloc[0]).dt.total_seconds()
+        self.assertAlmostEqual(r.rate, np.polyfit(seconds, sub["ZONE1(Spike)"], 1)[0] * 60)
+        self.assertEqual(w["power"], 3)
+        self.assertTrue(r.eligible())
+
+    def test_per_run_median_ewma_and_separate_conditions(self):
+        d = trace(repeats=3)
+        for j, rate in enumerate([18, 2, 13]):
+            d.loc[j * 48 : (j + 1) * 48 - 1, "ZONE1(Spike)"] = 704 + (np.arange(48) - 11) * rate / 60
+        r = self.rows(d)[0]
+        self.assertEqual(len(r.windows), 3)
+        self.assertAlmostEqual(r.rate, 13)
+        rows = self.series()
+        ref = register(self.db, self.root, rows[:5], self.cfg, "approved")
+        res = assess(rows, self.db, self.root, self.cfg)
+        self.assertEqual([a.state for a in res[-3:]], [NORMAL, NORMAL, SUSPECT])
+        self.assertEqual([a.streak for a in res[-3:]], [1, 2, 3])
+        self.assertAlmostEqual(res[-3].ewma["rate"], 0.7 * 18 + 0.3 * 14)
+        self.assertEqual(res[-1].baseline["id"], ref)
+        self.assertIn("3 Run 연속", res[-1].evidence)
+        for d in (trace(10, mv=90), trace(10, initial=720)):
+            wrong = self.rows(d, "other.csv")[0]
+            self.assertNotEqual(r.group(), wrong.group())
+            a = assess([wrong], self.db, self.root, self.cfg)[0]
+            self.assertEqual(a.state, HOLD)
+            self.assertIn("일치", a.evidence)
         with self.assertRaises(ValueError):
-            register(self.db, self.root, self.training[:4], self.cfg, "")
-        self.train()
-        self.assertEqual(self.score([*self.training, sample(6)])[-1].state, NORMAL)
-        self.assertTrue(all(a.state == HOLD for a in self.score(self.training)))
-        self.assertEqual(self.db.execute("SELECT count(*), n FROM heater_baselines").fetchone()[:], (1, 5))
+            register(self.db, self.root, [*rows[:4], wrong], self.cfg, "")
+
+    def test_pv_and_cap_independence(self):
+        rows = self.series()
+        register(self.db, self.root, rows[:5], self.cfg, "approved")
+        for has_cap in (True, False):
+            data = [self.rows(trace(i, 10, with_cap=has_cap), f"r{i}.csv")[0] for i in range(6, 9)]
+            self.assertEqual(assess(data, self.db, self.root, self.cfg)[-1].state, SUSPECT)
+        d = trace(7).drop(columns=["ZONE1(SP)", "ZONE1(Profile)"])
+        self.assertTrue(self.rows(d)[0].eligible())
+        info = reference_duration(load_trace(self.root / "run.csv", {}), rows[0], rows[0].windows[0], self.cfg)
+        self.assertIn("PV 누락", info)
+
+    def test_mv_break_gap_and_sensor_failures(self):
+        cases = []
+        df = trace()
+        df.loc[25, "ZONE1(MV)"] = 75
+        cases.append((df, "범위 이탈"))
+        cases.append((trace().drop(index=list(range(16, 27))), "시간 결측"))
+        df = trace()
+        df.loc[20, "ZONE1(Spike)"] = 1800
+        cases.append((df, "이상값"))
+        df = trace()
+        df.loc[20, "ZONE1(Spike)"] = 850
+        cases.append((df, "이상값"))
+        df = trace()
+        df.loc[20, "ZONE1(Spike)"] = np.nan
+        cases.append((df, "결측"))
+        cases.append((trace().drop(columns=["ZONE1(Spike)"]), "Spike TC 태그 누락"))
+        cases.append((trace().drop(columns=["ZONE1(MV)"]), "MV 태그 누락"))
+        for frame, reason in cases:
+            with self.subTest(reason=reason):
+                r = self.rows(frame)[0]
+                self.assertIn(reason, r.quality)
+                self.assertIsNone(r.rate)
+
+    def test_bad_timestamps_only_invalidate_affected_episode(self):
+        for corruption in ("duplicate", "reverse", "missing"):
+            df = trace(repeats=2)
+            if corruption == "duplicate":
+                df.loc[21, "Time"] = df.loc[20, "Time"]
+            elif corruption == "reverse":
+                df.loc[21, "Time"] = df.loc[19, "Time"]
+            else:
+                df.loc[21, "Time"] = pd.NaT
+            r = self.rows(df)[0]
+            self.assertEqual(len(r.windows), 1)
+            self.assertEqual(r.windows[0]["entry"], 49)
+            self.assertIn("타임스탬프", r.exclusions[0][2])
+
+    def test_abort_before_window_and_after_window(self):
+        rows = self.series()
+        register(self.db, self.root, rows[:5], self.cfg, "approved")
+        df = trace(8, 11, repeats=2)
+        df["Abort"] = 0
+        df.loc[45:, "Abort"] = 1
+        r = self.rows(df)[0]
+        self.assertTrue(r.aborted)
+        self.assertFalse(r.eligible())
+        self.assertEqual(len(r.windows), 1)
+        self.assertEqual(assess([r], self.db, self.root, self.cfg)[0].state, NORMAL)
+        self.assertIn("Abort", r.exclusions[-1][2])
         with self.assertRaises(ValueError):
-            register(self.db, self.root, [*self.training[:-1], sample(5, quality="Abort 기록")], self.cfg, "")
+            register(self.db, self.root, [*rows[:4], r], self.cfg, "bad")
+        df["Abort"] = 1
+        self.assertIn("Abort", self.rows(df)[0].quality)
+        self.assertIsNone(self.rows(trace(), abort=True)[0].rate)
 
-    def test_output_reserve_before_slower_heating(self):
-        self.train()
-        rows = [sample(i, mv=80.0) for i in range(5, 8)]
-        a = self.score(rows)
-        self.assertEqual([x.state for x in a], [NORMAL, NORMAL, CAUTION])
-        self.assertAlmostEqual(a[0].ewma["mv"], 66.0)
-        self.assertIn("3회 연속", a[-1].evidence)
-        self.assertEqual(a[-1].row.duration, a[-1].baseline["stats"]["duration"]["center"])
+    def test_named_abort_run_history_and_unknown_entry(self):
+        d = trace()
+        d.to_csv(self.root / "TUBE01_A_1_20250101_000045_AB.csv", index=False)
+        rows, issues = scan(self.root, self.cfg, self.db)
+        self.assertFalse(issues)
+        self.assertTrue(rows[0].aborted)
+        self.assertIsNotNone(rows[0].rate)
+        d["ZONE1(MV)"] = 80
+        left = self.rows(d)[0]
+        measured = self.rows(trace())[0]
+        self.assertFalse(left.entry_observed)
+        self.assertNotEqual(left.group(), measured.group())
 
-    def test_saturation_plus_time_or_lag_and_reset(self):
-        self.train()
-        for changes in ({"duration": 150.0}, {"lag": 35.0}):
-            rows = [sample(i, saturation=70.0, **changes) for i in range(5, 8)]
-            self.assertEqual(self.score(rows)[-1].state, SUSPECT)
-            rows.insert(2, sample(7, cap=None, quality="상한 결측"))
-            rows[-1] = replace(rows[-1], start=sample(8).start, end=sample(8).end)
-            self.assertEqual(self.score(rows)[-1].state, NORMAL)
-        self.assertEqual(self.score([sample(i, duration=160.0) for i in range(5, 12)])[-1].state, NORMAL)
+    def test_minimum_points_thermal_and_neighbor_conditions(self):
+        self.assertIn("샘플 수", self.rows(trace(), cfg=replace(self.cfg, min_points=32))[0].quality)
+        a = trace()
+        a["ZONE2(MV)"] = 30
+        cfg = replace(self.cfg, neighbor_width=10)
+        cold = self.rows(a, cfg=cfg)[0]
+        self.assertEqual(cold.neighbor_band, 30)
+        a["ZONE2(MV)"] = 55
+        self.assertNotEqual(cold.group(), self.rows(a, cfg=cfg)[0].group())
+        a["StartMode"] = "cold"
+        r = self.rows(a)[0]
+        a["StartMode"] = "warm"
+        self.assertNotEqual(r.group(), self.rows(a)[0].group())
 
-    def test_replacement_and_archived_evidence(self):
-        old = self.train()
-        self.score([sample(6)])
-        add_replacement(self.db, self.root, "T", "Z", sample(7).start, "정비 교체")
-        rows = [sample(i, mv=55.0) for i in range(7, 12)]
-        self.assertEqual(self.score(rows)[-1].state, HOLD)
-        with self.assertRaises(ValueError):
-            register(self.db, self.root, [*self.training[:4], rows[0]], self.cfg, "혼합")
-        new = register(self.db, self.root, rows, self.cfg, "교체 후")
-        a = self.score([sample(6), sample(12)])
-        self.assertEqual([x.baseline["id"] for x in a], [old, new])
-        self.assertNotEqual(a[0].epoch, a[1].epoch)
-        previous = self.db.execute("SELECT state FROM heater_history WHERE baseline=?", (old,)).fetchall()
-        self.assertIn(NORMAL, [x[0] for x in previous])
+    def test_sustained_run_count_resets_on_recovery(self):
+        rows = self.series(10)
+        register(self.db, self.root, rows[:5], self.cfg, "confirmed")
+        rows[7] = self.rows(trace(7, 18), "r7.csv")[0]
+        result = assess(rows, self.db, self.root, self.cfg)
+        self.assertEqual([a.streak for a in result[5:]], [1, 2, 0, 1, 2])
+        self.assertTrue(all(a.state == NORMAL for a in result[5:]))
+
+    def test_legacy_approvals_and_replacement(self):
+        rows = self.series()
+        source = [{k: getattr(r, k) for k in ("path", "stamp", "start")} for r in rows[:5]]
+        with self.db:
+            self.db.execute(
+                "INSERT INTO heater_baselines(root,tube,zone,sources) VALUES(?,?,?,?)",
+                (str(self.root), "T1", "ZONE1", json.dumps(source)),
+            )
+        self.assertEqual(previous_approvals(self.db, self.root, rows), list(range(5)))
+        self.assertEqual(assess(rows, self.db, self.root, self.cfg)[-1].state, HOLD)
+        old = register(self.db, self.root, rows[:5], self.cfg, "before")
+        add_replacement(self.db, self.root, "T1", "ZONE1", rows[6].start, "service")
+        rows = self.series(13)
+        self.assertEqual(assess(rows, self.db, self.root, self.cfg)[-1].state, HOLD)
+        new = register(self.db, self.root, rows[6:11], self.cfg, "after")
+        a = assess(rows, self.db, self.root, self.cfg)
+        self.assertEqual((a[5].baseline["id"], a[-1].baseline["id"]), (old, new))
+        self.assertEqual(self.db.execute("SELECT count(*) FROM heater_baselines").fetchone()[0], 1)
+
+    def test_tag_mapping_missing_recipe_and_zone(self):
+        df = trace().rename(columns={"Time": "Clock", "ZONE1(Spike)": "Sensor", "ZONE1(MV)": "Output"})
+        self.assertTrue(
+            self.rows(
+                df,
+                cfg=Settings(
+                    log_columns={"time": "Clock"}, mappings={"T1": {"ZONE1": {"spike": "Sensor", "mv": "Output"}}}
+                ),
+            )[0].eligible()
+        )
+        df = trace().drop(columns=["Recipe Name"])
+        self.assertIn("Recipe", self.rows(df)[0].quality)
+        self.assertTrue(self.rows(df, cfg=Settings(conditions={"run.csv": "A"}))[0].eligible())
+        _, zones = tags_for(["RTI1_STC1", "RTI1_Zone 1의 제어 출력값 (MV %)", "FN(MV)"], {})
+        self.assertEqual(zones["ZONE1"]["spike"], "RTI1_STC1")
+        self.assertIn("FN", zones)
+
+    def test_cache_new_files_deleted_files_and_rules(self):
+        self.rows(trace())
+        with self.db:
+            results, _ = scan(self.root, self.cfg, self.db)
+            self.db.execute("CREATE TABLE ramp_cache_v1(fake TEXT)")
+        with patch("heater_life.read_csv", side_effect=AssertionError("reread")):
+            self.assertEqual(scan(self.root, replace(self.cfg, alpha=0.5), self.db)[0], results)
+        changed = scan(self.root, replace(self.cfg, window=20), self.db)[0]
+        self.assertEqual(changed[0].windows[0]["end"], 31)
+        self.rows(trace(rate=10))
+        self.assertAlmostEqual(scan(self.root, self.cfg, self.db)[0][0].rate, 10)
+        (self.root / "run.csv").unlink()
+        self.assertEqual(scan(self.root, self.cfg, self.db)[0], [])
 
 
-class DialogTests(unittest.TestCase):
+class UiTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication([])
 
-    def wait_for_rows(self, dlg):
-        end = monotonic() + 10
-        while dlg.worker and monotonic() < end:
-            QTest.qWait(20)
-        self.assertIsNone(dlg.worker)
-
-    def test_operator_approval_to_dashboard_warning(self):
+    def test_reopen_after_reference_registration_shows_one_suspected_zone(self):
         with TemporaryDirectory() as tmp:
-            root = Path(tmp)
+            root = Path(tmp).resolve()
             for day in range(8):
-                frame = trace()
-                frame["Time"] += pd.Timedelta(days=day)
-                frame["ZONE1(MV)"] = 60 if day < 5 else 80
-                frame.to_csv(root / f"run{day}.csv", index=False)
-            dlg = HeaterLifeDialog(root, database=root / "diag.sqlite")
-            dlg.show()
-            self.wait_for_rows(dlg)
-            self.assertEqual(dlg.locations[0].state, HOLD)
-            dlg.open_location()
-            dlg.runs.clearSelection()
-            dlg.runs.setRangeSelected(QTableWidgetSelectionRange(0, 0, 4, dlg.runs.columnCount() - 1), True)
-            with patch("heater_life_dialog.QInputDialog.getText", return_value=("승인", True)):
-                dlg.register_selected()
-            self.wait_for_rows(dlg)
-            self.assertEqual(dlg.locations[0].state, CAUTION)
-            self.assertIn("주의 1개", dlg.summary.text())
-            dlg.open_location()
-            self.assertEqual(dlg.selected.baseline["n"], 5)
-            self.assertIn("3회 연속", dlg.evidence.text())
-            self.assertIn("EWMA", [s.name() for s in dlg.trend.chart().series()])
-            dlg.reject()
-            dlg.deleteLater()
+                trace(day, 18 if day < 5 else 19 - day, repeats=3).to_csv(root / f"r{day}.csv", index=False)
+            from contextlib import closing
 
-    def test_open_run_dashboard_charts_settings_and_warm_cache(self):
-        with TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            path = root / "chosen.csv"
-            trace().to_csv(path, index=False)
-            parent = QWidget()
-            parent.plot_panel = type("Panel", (), {"csv_path": path})()
-            for warm in (False, True):
-                with (
-                    patch("heater_life.read_csv", side_effect=AssertionError("reread"))
-                    if warm
-                    else patch("heater_life.read_csv", wraps=__import__("heater_life").read_csv)
-                ):
-                    dlg = HeaterLifeDialog(root, parent, database=root / "diag.sqlite")
-                    dlg.show()
-                    self.wait_for_rows(dlg)
-                    self.assertEqual(dlg.scope.currentIndex(), 1)
-                    self.assertEqual(dlg.over.rowCount(), 1, dlg.status.text())
-                    dlg.open_location()
-                    self.assertEqual(dlg.selected.row.path, path.name)
-                    self.assertTrue(dlg.trend.chart().series())
-                dlg.graph_tabs.setCurrentIndex(1)
-                names = [s.name() for s in dlg.raw.chart().series()]
-                self.assertIn("구간 시작", names)
-                self.assertIn("목표 도달", names)
-                self.assertIn("MV", names)
-                settings = SettingsDialog(dlg.cfg, "T1", "ZONE1", parent=dlg)
-                settings.accept()
-                self.assertEqual(settings.result_cfg, dlg.cfg)
+            with closing(connect(root / "diag.sqlite")) as db:
+                rows, _ = scan(root, Settings(), db)
+                db.commit()
+                register(db, root, rows[:5], Settings(), "operator approved")
+            with patch("heater_life.read_csv", side_effect=AssertionError("unchanged CSV read")):
+                dlg = HeaterLifeDialog(root, database=root / "diag.sqlite")
+                until = monotonic() + 15
+                while dlg.worker and monotonic() < until:
+                    QTest.qWait(25)
+                self.assertIsNone(dlg.worker)
+                self.assertIn("Heater Zone 이상 의심 1개", dlg.summary.text())
+                dlg.open_location()
+                self.assertEqual(dlg.selected.streak, 3)
+                self.assertEqual(dlg.window_choice.count(), 3)
+                self.assertIn("전력 계통", dlg.evidence.text())
+                self.assertIn("EWMA", [s.name() for s in dlg.trend.chart().series()])
                 dlg.reject()
                 dlg.deleteLater()
+
+    def test_dashboard_detail_raw_and_widget_theme(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / "r.csv"
+            trace(repeats=2).to_csv(path, index=False)
+            parent = QWidget()
+            parent.plot_panel = type("Panel", (), {"csv_path": path})()
+            d = HeaterLifeDialog(root, parent, database=root / "diag.sqlite")
+            d.show()
+            until = monotonic() + 10
+            while d.worker and monotonic() < until:
+                QTest.qWait(30)
+            self.assertIsNone(d.worker)
+            self.assertEqual(d.over.rowCount(), 1, d.status.text())
+            d.open_location()
+            d.graph_tabs.setCurrentIndex(1)
+            self.assertEqual(d.window_choice.count(), 2)
+            d.window_choice.setCurrentIndex(1)
+            series = {s.name(): s for s in d.raw.chart().series()}
+            self.assertIn("Spike TC", series)
+            self.assertIn("MV", series)
+            self.assertEqual(series["분석창 시작"].at(0).x(), 59)
+            self.assertEqual(series["분석창 종료"].at(0).x(), 89)
+            dlg = SettingsDialog(d.cfg, "T1", "ZONE1", parent=d)
+            reference = StepStatisticsDialog._table()
+            for theme in (Theme.DARK, Theme.LIGHT):
+                setTheme(theme, save=False)
+                self.app.processEvents()
+                for view in (d.over, d.runs, d.metrics, dlg.maps, dlg.conditions):
+                    self.assertIs(type(view), type(reference))
+                    self.assertEqual(view.styleSheet(), reference.styleSheet())
+                    self.assertIs(type(view.scrollDelagate.hScrollBar), type(reference.scrollDelagate.hScrollBar))
+                    self.assertIs(type(view.scrollDelagate.vScrollBar), type(reference.scrollDelagate.vScrollBar))
+                self.assertIsInstance(d.config_btn, PushButton)
+            dlg.accept()
+            self.assertEqual(asdict(dlg.result_cfg), asdict(d.cfg))
+            d.reject()
             parent.deleteLater()
-
-
-if __name__ == "__main__":
-    unittest.main()

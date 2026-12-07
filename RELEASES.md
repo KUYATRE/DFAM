@@ -55,6 +55,13 @@ git worktree add --detach ../DFAM-v2.17 v2.17
 
 ## 변경 이력
 
+### v3.21.0 — 2026-12-07
+
+- Heater Life는 Run별 RecipeProcLog에서 MV 유지 구간을 찾아 고정 시간창의 Spike TC 상승률을 계산한다. 같은 Tube·Zone·MV·초기 Spike 온도 대역의 승인 정상 Run과 비교해 지속 하락 시 ‘Heater Zone 이상 의심’을 표시한다.
+- 상세 화면에 개별 분석창, Spike TC·MV 원본, 실측 전력, Run별 중앙값·EWMA와 제외 사유를 표시한다. Abort 전 유효창은 진단에 사용하며 정상 학습에서 제외한다. Profile PV·SV와 도달시간은 참고값이다.
+- 새 캐시·기준선·판정 이력을 분리했다. v3.20 기준과 교체 이력을 조회하고 유효한 이전 승인 원본을 선택해 새 기준선을 등록할 수 있다.
+- 현황·상세·설정의 표, 스크롤바, 작업 버튼을 기존 DFAM Fluent 위젯으로 통일했다. 산식·시범값과 검증 범위는 [Heater 진단 보고서](HEATER_DIAGNOSTICS.md)에 기록했다.
+
 ### v3.20.0 — 2026-12-07
 
 - Heater Life에서 Run별 RecipeProcLog의 고정 Profile PV 승온 구간을 분석한다. 시간 가중 평균 MV, 도달시간·승온율, 출력 상한 근접시간·비율, SV−PV 지연과 선택적 실측 전력·에너지를 표시한다.

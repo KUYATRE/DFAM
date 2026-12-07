@@ -1,10 +1,8 @@
-"""Read RecipeProcLog and measure one fixed Profile-PV band within each heating step."""
+"""Read RecipeProcLog and cache fixed-output Spike TC responses."""
 
-import hashlib
-import itertools
 import json
 import re
-from collections import Counter, defaultdict
+from collections import defaultdict
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
@@ -12,24 +10,32 @@ import numpy as np
 import pandas as pd
 
 from gas_usage_cache import source_stamp
+from heater_spike import Response, digest, extract_zone
 from latest_tube_logs import parse_log_filename, recipe_log_directories
 
 
 @dataclass
 class Settings:
-    low: float = 700
-    high: float = 730
-    max_gap: float = 5
-    near_cap_pct: float = 95
+    levels: list = field(default_factory=lambda: [80.0, 90.0, 100.0])
+    tolerance: float = 1.0
+    delay: float = 10.0
+    window: float = 30.0
+    min_points: int = 15
+    tc_width: float = 10.0
+    tc_min: float = -100.0
+    tc_max: float = 1600.0
+    max_tc_jump: float = 10.0
+    max_gap: float = 5.0
+    neighbor_width: float = 0.0
+    split_recipe: bool = True
+    ref_low: float = 700.0
+    ref_high: float = 730.0
+    cold_idle_hours: float = 0.0
     min_samples: int = 5
-    alpha: float = 0.3
+    alpha: float = 0.30
     consecutive: int = 3
-    sigma: float = 3
-    mv_delta: float = 5
-    duration_pct: float = 10
-    saturation_delta: float = 10
-    lag_delta: float = 5
-    cold_idle_hours: float = 0
+    sigma: float = 3.0
+    rate_delta: float = 1.0
     log_columns: dict = field(default_factory=dict)
     mappings: dict = field(default_factory=dict)
     conditions: dict = field(default_factory=dict)
@@ -37,92 +43,33 @@ class Settings:
     def extraction(self, tube, path):
         return digest(
             [
-                5,
-                self.low,
-                self.high,
-                self.max_gap,
-                self.near_cap_pct,
-                self.log_columns,
+                self.protocol(),
                 self.mappings.get(tube, {}) if tube else self.mappings,
                 self.conditions.get(str(path), ""),
             ]
         )
 
+    def protocol(self):
+        return [
+            "spike-v2",
+            self.levels,
+            self.tolerance,
+            self.delay,
+            self.window,
+            self.min_points,
+            self.tc_width,
+            self.tc_min,
+            self.tc_max,
+            self.max_tc_jump,
+            self.max_gap,
+            self.neighbor_width,
+            self.split_recipe,
+            self.cold_idle_hours,
+            self.log_columns,
+        ]
+
     def rules(self):
-        return {
-            k: getattr(self, k)
-            for k in (
-                "alpha",
-                "consecutive",
-                "sigma",
-                "min_samples",
-                "mv_delta",
-                "duration_pct",
-                "saturation_delta",
-                "lag_delta",
-            )
-        }
-
-
-def digest(value):
-    return hashlib.sha256(json.dumps(value, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
-
-
-@dataclass
-class Ramp:
-    path: str
-    tube: str
-    zone: str
-    recipe: str
-    step: str
-    start: str
-    end: str
-    low: float
-    high: float
-    tag_signature: str
-    stamp: str
-    mode: str = "미확인"
-    idle_hours: float | None = None
-    begin_s: float | None = None
-    end_s: float | None = None
-    reached: bool = False
-    duration: float | None = None
-    rate: float | None = None
-    mv: float | None = None
-    cap: float | None = None
-    cap_source: str = ""
-    cap_seconds: float | None = None
-    saturation: float | None = None
-    lag: float | None = None
-    power: float | None = None
-    energy: float | None = None
-    start_pv: float | None = None
-    sv_rate: float | None = None
-    quality: str = ""
-
-    def group(self):
-        return digest(
-            [
-                self.tube,
-                self.zone,
-                self.recipe,
-                self.step,
-                self.mode,
-                self.low,
-                self.high,
-                self.tag_signature,
-                self.cap,
-            ]
-        )
-
-    def eligible(self):
-        return (
-            not self.quality
-            and self.reached
-            and bool(self.recipe)
-            and self.cap is not None
-            and all(getattr(self, k) is not None for k in ("duration", "mv", "saturation", "lag"))
-        )
+        return {k: getattr(self, k) for k in ("min_samples", "alpha", "consecutive", "sigma", "rate_delta")}
 
 
 def normalized(name):
@@ -178,7 +125,12 @@ def tags_for(columns, overrides, log_columns=None):
     zones = {
         z: spec
         for z, spec in zones.items()
-        if "pv" in spec or "spike" in spec or (re.fullmatch(r"ZONE\d+", z) and ("mv" in spec or "sv" in spec))
+        if "pv" in spec
+        or "spike" in spec
+        or (
+            (re.fullmatch(r"ZONE\d+", z) or z in {"FN", "FCF", "FCC", "CN", "CRC", "CRR", "RR"})
+            and ("mv" in spec or "sv" in spec)
+        )
     }
     for z, spec in overrides.items():
         zones.setdefault(z, {}).update({k: v for k, v in spec.items() if v not in ("", None)})
@@ -203,20 +155,27 @@ def load_trace(path, overrides, log_columns=None):
         if k in fields
     }
     for spec in zones.values():
-        wanted.update(spec[k] for k in ("pv", "sv", "mv", "cap_tag", "power") if k in spec)
+        wanted.update(spec[k] for k in ("spike", "pv", "sv", "mv", "power") if k in spec)
     if "time" not in fields or not zones:
         raise ValueError("Time 또는 Zone 온도/출력 태그 없음")
     frame = read_csv(path, usecols=lambda c: c in wanted)
     raw_time = frame[fields["time"]].astype("string").str.strip()
     time_only = raw_time.str.fullmatch(r"\d{1,2}:\d{2}(:\d{2}(\.\d+)?)?", na=False)
     ticks = pd.to_datetime(raw_time.mask(time_only), format="mixed", errors="coerce")
-    bad_time = bool(ticks.isna().any())
-    valid = ticks.notna() & ~ticks.duplicated(keep="last")
-    frame = frame.loc[valid].reset_index(drop=True)
-    ticks = ticks.loc[valid].reset_index(drop=True)
-    if len(ticks) < 2 or not ticks.is_monotonic_increasing:
-        raise ValueError("시간 데이터 부족 또는 역순")
-    return frame, fields, zones, ticks, bad_time
+    valid = ticks.dropna()
+    if len(valid.unique()) < 2:
+        raise ValueError("날짜·시간 샘플 부족")
+    origin = valid.min()
+    sec = (ticks - origin).dt.total_seconds()
+    bad = [(float(v), float(v)) for v in sec[sec.duplicated(False) & sec.notna()].unique()]
+    last = sec.cummax().ffill().shift(1)
+    reversed_rows = sec < last
+    bad.extend(zip(sec[reversed_rows], last[reversed_rows]))
+    if sec.isna().any():
+        missing = sec.isna()
+        bad.extend(zip(sec.ffill().fillna(0)[missing], sec.bfill().fillna(sec.max())[missing]))
+    order = ticks[ticks.notna() & ~ticks.duplicated(keep="last")].sort_values().index
+    return frame.loc[order].reset_index(drop=True), fields, zones, ticks.loc[order].reset_index(drop=True), bad
 
 
 def vector(frame, spec, role):
@@ -233,119 +192,17 @@ def first_value(frame, fields, key):
     return next((s for s in vals if s), "")
 
 
-def step_spans(frame, fields, sv):
-    labels = []
-    for key in ("stepno", "stepname"):
-        if key in fields and frame[fields[key]].notna().any():
-            labels.append(frame[fields[key]].fillna("").astype(str).str.strip())
-    if labels:
-        names = labels[0] if len(labels) == 1 else labels[0] + " " + labels[1]
-        names = names.str.strip().to_numpy()
-        edges = np.r_[0, np.flatnonzero(names[:-1] != names[1:]) + 1, len(frame)]
-        counts = Counter()
-        for a, b in itertools.pairwise(edges):
-            counts[names[a]] += 1
-            if names[a]:
-                yield int(a), int(b), f"{names[a]} [{counts[names[a]]}]"
-        return
-    # One rising SV command and its following hold. A decrease ends the program.
-    edges = np.r_[0, np.flatnonzero(np.diff(sv) < 0) + 1, len(sv)]
-    for index, (a, b) in enumerate(itertools.pairwise(edges), 1):
-        up = np.flatnonzero(np.diff(sv[a:b]) > 0)
-        if len(up):
-            yield int(a + up[0]), int(b), f"SV Ramp [{index}]"
-
-
-def crossing(pv, seconds, level, first=0):
-    """First upward threshold crossing; never invent a crossing before log start."""
-    left, right = pv[first:-1], pv[first + 1 :]
-    hits = np.flatnonzero(
-        (left <= level) & (right >= level) & (right > left) & np.isfinite(left) & np.isfinite(right)
-    )
-    if not len(hits):
-        return None
-    i = first + int(hits[0])
-    fraction = (level - pv[i]) / (pv[i + 1] - pv[i])
-    return i, float(seconds[i] + fraction * (seconds[i + 1] - seconds[i]))
-
-
-def measure(row, sec, pv, sv, mv, caps, power, cfg, registered_cap=None):
-    entry = crossing(pv, sec, row.low)
-    if entry is None:
-        return False
-    hi = crossing(pv, sec, row.high, entry[0])
-    row.begin_s = entry[1]
-    row.end_s = hi[1] if hi else float(sec[-1])
-    row.reached = hi is not None
-    if row.end_s <= row.begin_s:
-        return False
-    left = np.maximum(sec[:-1], row.begin_s)
-    right = np.minimum(sec[1:], row.end_s)
-    used = right > left
-    dt = (right - left)[used]
-    span = row.end_s - row.begin_s
-    problems = []
-    if not hi:
-        problems.append("목표 PV 미도달")
-    if (np.diff(sec)[used] > cfg.max_gap).any():
-        problems.append("승온 구간 시간 결측")
-    if not (np.isfinite(pv[:-1][used]).all() and np.isfinite(pv[1:][used]).all()):
-        problems.append("승온 구간 PV 결측")
-    row.start_pv = float(pv[0]) if np.isfinite(pv[0]) else None
-    row.quality = " · ".join(filter(None, [row.quality, *problems]))
-    if any("결측" in p for p in problems):
-        return True
-    # Inspect progress across the interval, not just one upward threshold crossing.
-    knots = np.linspace(row.begin_s, row.end_s, 5)
-    sustained = np.all(np.diff(np.interp(knots, sec, pv)) > 0)
-    if not sustained:
-        commanded = re.search(r"heat\s*up|ramp|승온", row.step, re.IGNORECASE) or np.any(np.diff(sv) > 0)
-        if not hi and not commanded:
-            return False
-        row.quality = " · ".join(filter(None, [row.quality, "PV 지속 상승 불충분"]))
-        return True
-    if hi:
-        row.duration = span
-        row.rate = 60 * (row.high - row.low) / span
-
-    # SV and MV are held commands. Measured PV and power are interpolated in time.
-    def endpoints(series):
-        i = np.flatnonzero(used)
-        slope = (series[i + 1] - series[i]) / (sec[i + 1] - sec[i])
-        return series[i] + slope * (left[i] - sec[i]), series[i] + slope * (right[i] - sec[i])
-
-    commands = mv[:-1][used]
-    if np.isfinite(commands).all() and ((0 <= commands) & (commands <= 100)).all():
-        row.mv = float(dt @ commands / span)
+def adjacent_outputs(zone, outputs):
+    if re.fullmatch(r"ZONE\d+", zone):
+        i = int(zone[4:])
+        names = [f"ZONE{i - 1}", f"ZONE{i + 1}"]
     else:
-        problems.append("MV 누락 또는 % 범위 오류")
-    limits = caps[:-1][used]
-    if np.isnan(limits).all() and registered_cap is not None:
-        limits = np.full_like(limits, registered_cap)
-        row.cap_source = "사용자 등록"
-    if np.isfinite(limits).all() and ((0 < limits) & (limits <= 100)).all() and np.ptp(limits) < 1e-8:
-        row.cap = float(limits[0])
-        if row.mv is not None:
-            if (commands > limits + 0.01).any():
-                problems.append("MV가 등록 상한 초과")
-            else:
-                row.cap_seconds = float(dt[commands >= limits * cfg.near_cap_pct / 100].sum())
-                row.saturation = 100 * row.cap_seconds / span
-    else:
-        problems.append("출력 상한 미등록·결측 또는 구간 중 변경")
-    targets = sv[:-1][used]
-    if np.isfinite(targets).all():
-        p0, p1 = endpoints(pv)
-        row.lag = float(dt @ (targets - (p0 + p1) / 2) / span)
-        row.sv_rate = float((targets[-1] - targets[0]) * 60 / span)
-    else:
-        problems.append("SV 결측")
-    a, b = endpoints(power)
-    if np.isfinite(a).all() and np.isfinite(b).all():
-        row.power = float(dt @ ((a + b) / 2) / span)
-        row.energy = row.power * span / 3600
-    row.quality = " · ".join(dict.fromkeys(filter(None, row.quality.split(" · ") + problems)))
-    return True
+        physical = ["FN", "FCF", "FCC", "CN", "CRC", "CRR", "RR"]
+        if zone not in physical:
+            return []
+        i = physical.index(zone)
+        names = [physical[j] for j in (i - 1, i + 1) if 0 <= j < len(physical)]
+    return [outputs[n] for n in names if n in outputs]
 
 
 def extract_file(path, rel, tube, meta, cfg, stamp, aborted=False):
@@ -363,29 +220,28 @@ def extract_file(path, rel, tube, meta, cfg, stamp, aborted=False):
         or cfg.conditions.get(str(rel), "")
     )
     mode = first_value(frame, fields, "startmode") or "미확인"
-    notes = []
-    if not recipe:
-        notes.append("레시피 미확인 · 동일 조건 지정 필요")
-    if not tube:
-        tube = first_value(frame, fields, "tubeid")
-    if not tube:
-        notes.append("Tube ID 미확인")
-    if bad_time:
-        notes.append("시간 태그 결측")
+    flagged = np.zeros(len(frame), dtype=bool)
     if "abort" in fields:
-        vals = frame[fields["abort"]].dropna().astype(str).str.strip().str.lower()
-        aborted |= (~vals.isin(["", "0", "0.0", "false", "normal", "none", "no"])).any()
-    for key in ("status", "stepname"):
+        values = frame[fields["abort"]].fillna("").astype(str).str.strip().str.lower()
+        flagged |= ~values.isin(["", "0", "0.0", "false", "normal", "none", "no"]).to_numpy()
+    for key in ("stepname", "status"):
         if key in fields:
-            aborted |= frame[fields[key]].astype(str).str.contains(r"\babort(?:ed)?\b", case=False).any()
-    if aborted or "abort" in recipe.casefold() or path.stem.casefold().endswith("_ab"):
-        notes.append("Abort 기록")
+            flagged |= frame[fields[key]].astype(str).str.contains(r"\babort(?:ed)?\b", case=False).to_numpy()
+    cutoff = None
+    if flagged.any():
+        cutoff = float(sec[np.flatnonzero(flagged)[0]])
+    elif (aborted or path.stem.upper().endswith("_AB")) and meta and meta.dt:
+        cutoff = float((pd.Timestamp(meta.dt) - times.iloc[0]).total_seconds())
+    elif aborted or path.stem.upper().endswith("_AB"):
+        cutoff = 0.0
+    aborted = cutoff is not None
+    outputs = {zone: vector(frame, spec, "mv") for zone, spec in zones.items()}
     out = []
     for zone, spec in zones.items():
-        pv, sv, mv, power = (vector(frame, spec, k) for k in ("pv", "sv", "mv", "power"))
+        power = vector(frame, spec, "power")
         if spec.get("unit") == "W":
             power = power / 1000
-        caps = vector(frame, spec, "cap_tag")
+        signature = digest([cfg.protocol(), spec.get("spike"), spec.get("mv")])
         base = {
             "path": str(rel),
             "tube": tube,
@@ -393,26 +249,28 @@ def extract_file(path, rel, tube, meta, cfg, stamp, aborted=False):
             "recipe": recipe,
             "start": str(times.iloc[0]),
             "end": str(times.iloc[-1]),
-            "low": cfg.low,
-            "high": cfg.high,
             "mode": mode,
             "stamp": stamp,
-            "tag_signature": digest([spec, cfg.log_columns, cfg.near_cap_pct, cfg.max_gap]),
-            "cap_source": spec.get("cap_tag", ""),
-            "quality": " · ".join(notes),
+            "tag_signature": signature,
+            "aborted": aborted,
+            "recipe_group": recipe if cfg.split_recipe else "",
+            "quality": "Tube ID 미확인"
+            if not tube
+            else ("Recipe 미확인 · 동일 조건 지정 필요" if cfg.split_recipe and not recipe else ""),
         }
-        count = len(out)
-        for a, b, step in step_spans(frame, fields, sv):
-            if b - a < 2:
-                continue
-            row = Ramp(step=step, **base)
-            if measure(row, sec[a:b], pv[a:b], sv[a:b], mv[a:b], caps[a:b], power[a:b], cfg, spec.get("cap")):
-                out.append(row)
-        if count == len(out):
-            row = Ramp(step="—", **base)
-            reason = "Profile PV 누락" if not np.isfinite(pv).any() else "고정 PV 승온 구간 식별 실패"
-            row.quality = " · ".join(filter(None, [row.quality, reason]))
-            out.append(row)
+        out.extend(
+            extract_zone(
+                base,
+                cfg,
+                sec,
+                vector(frame, spec, "spike"),
+                outputs[zone],
+                power,
+                adjacent_outputs(zone, outputs),
+                bad_time,
+                cutoff,
+            )
+        )
     return out
 
 
@@ -428,10 +286,19 @@ def abort_lookup(history_dir):
     return result
 
 
+def run_metadata(path):
+    if path.stem.upper().endswith(("_AB", "_END")):
+        return parse_log_filename(path.with_stem(path.stem.rsplit("_", 1)[0]))
+    return parse_log_filename(path)
+
+
 def shift_or_companion(path):
     return bool(
         re.fullmatch(r"tube\d+_\d{6}_\d{1,2}", path.stem, re.IGNORECASE)
-        or path.stem.upper().endswith(("_AB", "_END"))
+        or (
+            re.search(r"_\d{8}_\d{4,6}_(?:AB|END)$", path.stem, re.IGNORECASE)
+            and not parse_log_filename(path.with_stem(path.stem.rsplit("_", 1)[0]))
+        )
         or any(
             p.casefold() in {"proclog", "recipehistorylog", "recipedailyhistorylog", "alarmhistorylog"}
             for p in path.parts
@@ -450,7 +317,7 @@ def scan(root, cfg, db, cancelled=lambda: False, progress=lambda s: None, histor
                 # Shift-level ProcLog and companion recipe-history exports are not individual runs.
                 if shift_or_companion(path):
                     continue
-                meta = parse_log_filename(path)
+                meta = run_metadata(path)
                 tube = str(
                     tube_folder or (folder.relative_to(root) / meta.tube if meta else folder.relative_to(root))
                 )
@@ -460,12 +327,12 @@ def scan(root, cfg, db, cancelled=lambda: False, progress=lambda s: None, histor
         issues.append(f"{Path(extra).name} · Run별 RecipeProcLog가 아닌 파일")
     elif extra and Path(extra).is_file() and not any(p == Path(extra) for p, _, _ in files):
         path = Path(extra).resolve()
-        meta = parse_log_filename(path)
+        meta = run_metadata(path)
         files.append((path, meta, meta.tube if meta else path.parent.name))
     rows = []
     if db is not None:
         db.execute(
-            "CREATE TABLE IF NOT EXISTS ramp_cache_v1 (path TEXT, config TEXT, stamp TEXT, payload TEXT, PRIMARY KEY(path,config))"
+            "CREATE TABLE IF NOT EXISTS spike_cache_v1 (path TEXT, config TEXT, stamp TEXT, payload TEXT, PRIMARY KEY(path,config))"
         )
     for i, (path, meta, tube) in enumerate(files, 1):
         if cancelled():
@@ -483,7 +350,7 @@ def scan(root, cfg, db, cancelled=lambda: False, progress=lambda s: None, histor
         key = str(path), digest([str(root), cfg.extraction(tube, rel)])
         cached = (
             db.execute(
-                "SELECT payload FROM ramp_cache_v1 WHERE path=? AND config=? AND stamp=?", (*key, stamp)
+                "SELECT payload FROM spike_cache_v1 WHERE path=? AND config=? AND stamp=?", (*key, stamp)
             ).fetchone()
             if db is not None and identity
             else None
@@ -491,7 +358,7 @@ def scan(root, cfg, db, cancelled=lambda: False, progress=lambda s: None, histor
         if cached:
             try:
                 data, error = json.loads(cached[0])
-                rows.extend(Ramp(**item) for item in data)
+                rows.extend(Response(**item) for item in data)
                 if error:
                     issues.append(f"{rel} · {error}")
                 continue
@@ -512,7 +379,7 @@ def scan(root, cfg, db, cancelled=lambda: False, progress=lambda s: None, histor
             issues.append(f"{rel} · {error}")
         if db is not None and stable:
             db.execute(
-                "INSERT OR REPLACE INTO ramp_cache_v1 VALUES(?,?,?,?)",
+                "INSERT OR REPLACE INTO spike_cache_v1 VALUES(?,?,?,?)",
                 (*key, stamp, json.dumps([[asdict(v) for v in values], error], ensure_ascii=False)),
             )
     # Compute idle time using distinct runs, not different zones of the same run.
@@ -534,7 +401,7 @@ def scan(root, cfg, db, cancelled=lambda: False, progress=lambda s: None, histor
     seen = set()
     clean = []
     for r in sorted(rows, key=lambda r: (r.start, r.path)):
-        identity = r.tube, r.zone, r.recipe, r.start, r.step
+        identity = r.tube, r.zone, r.start, r.group()
         if identity not in seen:
             clean.append(r)
             seen.add(identity)

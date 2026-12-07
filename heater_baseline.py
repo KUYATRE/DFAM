@@ -12,19 +12,9 @@ import numpy as np
 from heater_life import digest
 
 NORMAL = "정상"
-CAUTION = "출력 여유 감소 주의"
-SUSPECT = "가열 성능 저하 의심"
+SUSPECT = "Heater Zone 이상 의심"
 HOLD = "판정 보류"
-METRICS = {
-    "mv": "평균 MV (%)",
-    "duration": "도달시간 (s)",
-    "rate": "승온 속도 (°C/min)",
-    "saturation": "상한 근접 비율 (%)",
-    "cap_seconds": "상한 근접 시간 (s)",
-    "lag": "평균 SV−PV (°C)",
-    "power": "평균 실측 전력 (kW)",
-    "energy": "실측 에너지 (kWh)",
-}
+METRICS = {"rate": "Spike TC 상승률 (°C/min)", "power": "실측 전력 (kW)"}
 
 
 def connect(path):
@@ -42,6 +32,13 @@ def connect(path):
             key TEXT PRIMARY KEY, root TEXT, tube TEXT, zone TEXT, start TEXT, saved TEXT,
             baseline INTEGER, epoch INTEGER, state TEXT, evidence TEXT, payload TEXT);
         CREATE INDEX IF NOT EXISTS heater_history_location ON heater_history(root,tube,zone,start);
+        CREATE TABLE IF NOT EXISTS spike_baselines(
+            id INTEGER PRIMARY KEY, root TEXT, tube TEXT, zone TEXT, grp TEXT, epoch INTEGER,
+            effective TEXT, created TEXT, label TEXT, n INTEGER, stats TEXT, sources TEXT);
+        CREATE TABLE IF NOT EXISTS spike_history(
+            key TEXT PRIMARY KEY, root TEXT, tube TEXT, zone TEXT, start TEXT, saved TEXT,
+            baseline INTEGER, epoch INTEGER, state TEXT, evidence TEXT, payload TEXT);
+        CREATE INDEX IF NOT EXISTS spike_history_location ON spike_history(root,tube,zone,start);
     """)
     return db
 
@@ -75,7 +72,7 @@ def register(db, root, rows, cfg, label):
     if len(rows) < cfg.min_samples:
         raise ValueError(f"검증한 정상 Run이 {cfg.min_samples}개 이상 필요합니다.")
     if not all(r.eligible() for r in rows) or len({r.group() for r in rows}) != 1:
-        raise ValueError("같은 운전 조건의 완전한 정상 승온 구간만 등록할 수 있습니다.")
+        raise ValueError("같은 MV·초기 열 조건의 유효한 정상 Run만 등록할 수 있습니다. Abort Run은 제외하세요.")
     events = replacements(db, root)
     epochs = {epoch_at(events, r) for r in rows}
     if len(epochs) != 1 or any(
@@ -95,7 +92,7 @@ def register(db, root, rows, cfg, label):
     r = rows[0]
     with db:
         cursor = db.execute(
-            """INSERT INTO heater_baselines(root,tube,zone,grp,epoch,effective,created,label,n,stats,sources)
+            """INSERT INTO spike_baselines(root,tube,zone,grp,epoch,effective,created,label,n,stats,sources)
             VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
             (
                 str(root),
@@ -129,88 +126,72 @@ class Assessment:
 def assess(rows, db, root, cfg, archive=True):
     events = replacements(db, root)
     bases = defaultdict(list)
-    for record in db.execute("SELECT * FROM heater_baselines WHERE root=? ORDER BY effective,id", (str(root),)):
+    for record in db.execute(
+        """SELECT id,tube,zone,grp,epoch,effective,label,n,stats,
+            json_extract(sources,'$[0].mv_low') AS mv_low,json_extract(sources,'$[0].mv_high') AS mv_high,
+            json_extract(sources,'$[0].tc_low') AS tc_low,json_extract(sources,'$[0].tc_high') AS tc_high
+            FROM spike_baselines WHERE root=? ORDER BY effective,id""",
+        (str(root),),
+    ):
         base = dict(record)
         base["stats"] = json.loads(base["stats"])
-        base.pop("sources")
         bases[base["grp"], base["epoch"]].append(base)
     running, results = {}, []
-    by_run = defaultdict(list)
-    for r in rows:
-        by_run[r.start, r.tube, r.zone, r.recipe].append(r)
-    condition_groups = defaultdict(set)
-    for (_, tube, zone, recipe), run_rows in sorted(by_run.items()):
-        for r in run_rows:
-            group = r.group()
-            condition = tube, zone, recipe, r.mode, r.low, r.high
-            if r.step == "—":
-                for missing in condition_groups[condition]:
-                    running.pop(missing, None)
-            condition_groups[condition].add(group)
-            epoch = epoch_at(events, r)
-            base = next((b for b in reversed(bases[group, epoch]) if b["effective"] < r.start), None)
-            item = Assessment(r, epoch=epoch, baseline=base)
-            results.append(item)
-            reason = r.quality
-            if any(r.start < e["at"] <= r.end for e in events.get((tube, zone), ())):
-                reason = "Run 도중 Heater 교체"
-            if reason or not r.eligible() or base is None or base["n"] < cfg.min_samples:
-                item.evidence = reason or (
-                    "정상 기준선 미등록 또는 기준 적용일 이전" if not base else "비교 표본 또는 지표 부족"
-                )
-                # An invalid sample can lack the cap and thus have a different group key.
-                if reason:
-                    for affected in condition_groups[condition, r.step]:
-                        running.pop(affected, None)
-                running.pop(group, None)
-                continue
-            condition_groups[condition, r.step].add(group)
-            stats = base["stats"]
-            center = {k: v["center"] for k, v in stats.items()}
-            previous, kind, count, base_id = running.get(group, (center, None, 0, None))
-            if base_id != base["id"]:
-                previous, kind, count = center, None, 0
-            ewma = {
-                k: cfg.alpha * getattr(r, k) + (1 - cfg.alpha) * previous.get(k, center[k])
-                for k in center
-                if getattr(r, k) is not None
-            }
-            floors = {
-                "mv": cfg.mv_delta,
-                "duration": center["duration"] * cfg.duration_pct / 100,
-                "lag": cfg.lag_delta,
-                "saturation": cfg.saturation_delta,
-            }
-            limits = {k: max(v, cfg.sigma * stats[k]["spread"]) for k, v in floors.items()}
-
-            high = {
-                k: ewma[k] - center[k] >= limit and getattr(r, k) - center[k] >= limit
-                for k, limit in limits.items()
-            }
-            bad_time, bad_lag = high["duration"], high["lag"]
-            if high["saturation"] and (bad_time or bad_lag):
-                candidate = SUSPECT
-                keys = ["saturation", "duration" if bad_time else "lag"]
-            elif (
-                high["mv"]
-                and r.duration - center["duration"] < limits["duration"]
-                and r.lag - center["lag"] < limits["lag"]
-            ):
-                candidate, keys = CAUTION, ["mv", "duration"]
+    tubes = defaultdict(list)
+    for (grp, epoch), records in bases.items():
+        for base in records:
+            tubes[base["tube"], base["zone"], epoch].append(base)
+    active = defaultdict(set)
+    for r in sorted(rows, key=lambda row: (row.start, row.path, row.zone)):
+        group = r.group()
+        epoch = epoch_at(events, r)
+        location = r.tube, r.zone, epoch
+        base = next((b for b in reversed(bases[group, epoch]) if b["effective"] < r.start), None)
+        item = Assessment(r, epoch=epoch, baseline=base)
+        results.append(item)
+        reason = r.quality
+        if any(r.start < e["at"] <= r.end for e in events.get((r.tube, r.zone), ())):
+            reason = "Run 도중 Heater 교체"
+        if reason or r.rate is None:
+            item.evidence = reason or "유효한 Spike TC 구간 없음"
+            for g in active[location, r.recipe_group, r.mode]:
+                running.pop(g, None)
+            continue
+        if not base or base["n"] < cfg.min_samples:
+            if bases[group, epoch]:
+                item.evidence = "정상 표본 부족 또는 기준선 적용 시각 이전"
+            elif candidates := [b for b in tubes[location] if b["effective"] < r.start]:
+                matching_mv = [b for b in candidates if (b["mv_low"], b["mv_high"]) == (r.mv_low, r.mv_high)]
+                if not matching_mv:
+                    mismatch = "승인 기준과 MV 범위 불일치"
+                elif not any((b["tc_low"], b["tc_high"]) == (r.tc_low, r.tc_high) for b in matching_mv):
+                    mismatch = "승인 기준과 초기 Spike TC 온도 대역 불일치"
+                else:
+                    mismatch = "일치하는 Recipe·기동·인접 출력 또는 분석 설정 기준 없음"
+                item.evidence = f"{r.condition()} · {mismatch}"
             else:
-                candidate, keys = NORMAL, ["mv", "duration"]
-            count = count + 1 if kind == candidate else 1
-            item.ewma, item.thresholds, item.streak = ewma, limits, count
-            item.state = candidate if count >= cfg.consecutive else NORMAL
-            pieces = []
-            for k in keys:
-                diff = getattr(r, k) - center[k]
-                unit = "%p" if k in ("mv", "saturation") else ("초" if k == "duration" else "°C")
-                pieces.append(f"{METRICS[k]} {getattr(r, k):.2f} / 기준 {center[k]:.2f} ({diff:+.2f}{unit})")
-            item.evidence = " · ".join(pieces)
-            if candidate != NORMAL:
-                item.evidence += f" · {candidate} 조건 {count}회 연속 / 설정 {cfg.consecutive}회"
-            running[group] = ewma, candidate, count, base["id"]
+                item.evidence = "정상 기준 미등록 · 승인 정상 Run 부족"
+            continue
+        center = base["stats"]["rate"]["center"]
+        limit = max(cfg.rate_delta, cfg.sigma * base["stats"]["rate"]["spread"])
+        previous, count, ref = running.get(group, (center, 0, None))
+        if ref != base["id"]:
+            previous, count = center, 0
+        ewma = cfg.alpha * r.rate + (1 - cfg.alpha) * previous
+        count = count + 1 if center - r.rate >= limit and center - ewma >= limit else 0
+        item.streak = count
+        item.ewma = {"rate": ewma}
+        item.thresholds = {"rate": limit}
+        item.state = SUSPECT if count >= cfg.consecutive else NORMAL
+        delta = r.rate - center
+        change = f"{abs(delta):.2f}°C/min 감소" if delta < 0 else f"{delta:+.2f}°C/min"
+        item.evidence = (
+            f"{r.zone} {item.state} · MV {r.mv_low:g}~{r.mv_high:g}% · Spike TC 상승률 "
+            f"{center:.2f} → {r.rate:.2f}°C/min · 기준 대비 {change} "
+            f"· 하락 조건 {count} Run 연속"
+        )
+        active[location, r.recipe_group, r.mode].add(group)
+        running[group] = ewma, count, base["id"]
     if archive:
         snapshot = datetime.now().isoformat(timespec="seconds")
         rules = cfg.rules()
@@ -226,5 +207,19 @@ def assess(rows, db, root, cfg, archive=True):
                 (key, str(root), r.tube, r.zone, r.start, snapshot, base_id, a.epoch, a.state, a.evidence, payload)
             )
         with db:
-            db.executemany("INSERT OR IGNORE INTO heater_history VALUES(?,?,?,?,?,?,?,?,?,?,?)", records)
+            db.executemany("INSERT OR IGNORE INTO spike_history VALUES(?,?,?,?,?,?,?,?,?,?,?)", records)
     return results
+
+
+def previous_approvals(db, root, rows):
+    """Only unchanged source runs from the old approval for this physical zone are candidates."""
+    if not rows:
+        return []
+    first = rows[0]
+    approved = set()
+    for record in db.execute(
+        "SELECT sources FROM heater_baselines WHERE root=? AND tube=? AND zone=?",
+        (str(root), first.tube, first.zone),
+    ):
+        approved.update((src["path"], src.get("start"), src.get("stamp")) for src in json.loads(record[0]))
+    return [i for i, r in enumerate(rows) if r.eligible() and (r.path, r.start, r.stamp) in approved]

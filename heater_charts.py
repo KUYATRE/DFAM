@@ -71,28 +71,33 @@ def trend_chart(items, metric, selected):
     return chart
 
 
-def trace_chart(trace, row, max_gap):
+def trace_chart(trace, row, max_gap, window=None):
     frame, _, zones, times, _ = trace
     chart = QChart()
     chart.legend().setAlignment(Qt.AlignBottom)
     spec = zones.get(row.zone, {})
     sec = (times - times.iloc[0]).dt.total_seconds().to_numpy()
     lo, hi = 0, float(sec[-1])
-    if row.begin_s is not None:
-        margin = max(10, (row.end_s - row.begin_s) * 0.25)
-        lo, hi = max(lo, row.begin_s - margin), min(hi, row.end_s + margin)
+    if window is not None:
+        margin = max(10, (window["end"] - window["begin"]) * 0.25)
+        lo, hi = max(lo, window["begin"] - margin), min(hi, window["end"] + margin)
     indices = np.flatnonzero((sec >= lo) & (sec <= hi))
     gap_id = np.r_[0, np.cumsum(np.diff(sec) > max_gap)]
     if indices.size > 4000:
         indices = indices[np.linspace(0, len(indices) - 1, 4000).astype(int)]
-    data = {k: vector(frame, spec, k)[indices] for k in ("pv", "sv", "mv")}
-    temps = np.r_[data["pv"], data["sv"]]
+    data = {k: vector(frame, spec, k)[indices] for k in ("spike", "pv", "sv", "mv")}
+    temps = np.r_[data["spike"], data["pv"], data["sv"]]
     temps = temps[np.isfinite(temps)]
-    low, high = (min(temps) - 2, max(temps) + 2) if len(temps) else (row.low - 2, row.high + 2)
+    low, high = (min(temps) - 2, max(temps) + 2) if len(temps) else (0, 100)
     x = axis(chart, "Run 시작 후 시간 (s)", Qt.AlignBottom, lo, hi)
     y = axis(chart, "온도 (°C)", Qt.AlignLeft, low, high)
     output = axis(chart, "MV (%)", Qt.AlignRight, 0, 100)
-    for role, name, color in [("pv", "Profile PV", "#007a8c"), ("sv", "SV", "#a23f60"), ("mv", "MV", "#b56b10")]:
+    for role, name, color in [
+        ("spike", "Spike TC", "#007a8c"),
+        ("pv", "Profile PV (참고)", "#73839b"),
+        ("sv", "SV (참고)", "#a23f60"),
+        ("mv", "MV", "#b56b10"),
+    ]:
         points = []
         first = True
         for i, v in enumerate(np.append(data[role], np.nan)):
@@ -105,10 +110,46 @@ def trace_chart(trace, row, max_gap):
                 points = []
             if np.isfinite(v):
                 t = sec[indices[i]]
-                if points and role != "pv":
+                if points and role in ("sv", "mv"):
                     points.append((t, points[-1][1]))
                 points.append((t, v))
-    if row.begin_s is not None:
-        for name, t in [("구간 시작", row.begin_s), ("목표 도달" if row.reached else "관측 종료", row.end_s)]:
+    if window is not None:
+        for name, t in [("분석창 시작", window["begin"]), ("분석창 종료", window["end"])]:
             add_line(chart, x, y, name, "#586777", [(t, low), (t, high)], dashed=True)
     return chart
+
+
+def reference_duration(trace, row, window, cfg):
+    frame, fields, zones, ticks, bad = trace
+    label = f"참고 Profile PV {cfg.ref_low:g}→{cfg.ref_high:g}°C · "
+    if window is None:
+        return label + "선택한 분석창 없음"
+    sec = (ticks - ticks.iloc[0]).dt.total_seconds().to_numpy()
+    i = int(np.searchsorted(sec, window["begin"], side="right") - 1)
+    columns = [fields[k] for k in ("stepno", "stepname") if k in fields and frame[fields[k]].notna().any()]
+    if not columns:
+        return label + "Step 미확인"
+    same = frame[columns].fillna("").eq(frame[columns].fillna("").iloc[i]).all(axis=1).to_numpy()
+    edges = np.flatnonzero(np.diff(np.r_[False, same, False])).reshape(-1, 2)
+    a, b = next((a, b) for a, b in edges if a <= i < b)
+    pv = vector(frame, zones.get(row.zone, {}), "pv")[a:b]
+    t = sec[a:b]
+    if not np.isfinite(pv).any():
+        return label + "PV 누락"
+    begin = None
+    for level in (cfg.ref_low, cfg.ref_high):
+        hits = np.flatnonzero((pv[:-1] <= level) & (pv[1:] >= level) & (np.diff(pv) > 0))
+        times = [t[j] + (level - pv[j]) * (t[j + 1] - t[j]) / (pv[j + 1] - pv[j]) for j in hits]
+        hit = next((v for v in times if begin is None or v > begin), None)
+        if hit is None:
+            return label + ("시작 통과 미확인" if begin is None else "목표 미도달")
+        if begin is None:
+            begin = hit
+    intervals = (t[:-1] < hit) & (t[1:] > begin)
+    if (
+        (np.diff(t)[intervals] > cfg.max_gap).any()
+        or not np.isfinite(pv[:-1][intervals] + pv[1:][intervals]).all()
+        or any(lo <= hit and hi >= begin for lo, hi in bad)
+    ):
+        return label + "구간 결측·시간 이상"
+    return label + f"선택 Step 도달시간 {hit - begin:.2f}초"
