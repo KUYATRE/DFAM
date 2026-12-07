@@ -11,6 +11,7 @@ from reference_comparison import ReferenceComparisonDialog
 from gas_usage_dialog import GasUsageDialog
 from latest_tube_logs import LatestTubeDialog, parse_log_filename
 from boat_timeline import BoatTimelineDialog
+from heater_life_dialog import HeaterLifeDialog
 
 from PySide6.QtGui import (
     QIcon, QAction, QPainter, QColor, QPen, QCursor, QBrush, QPainterPath
@@ -134,7 +135,7 @@ class AppSettingsDialog(QDialog):
         self.history_edit = QLineEdit(history_dir)
         self.proc_log_edit = QLineEdit(proc_log_dir)
         self.proc_log_edit.setPlaceholderText(DEFAULT_PROC_LOG_DIR)
-        self.proc_log_edit.setToolTip("Folder for gas usage logs. The app checks this path when you run a calculation.")
+        self.proc_log_edit.setToolTip("ProcLog folder for Gas Usage and Heater Life.")
 
         self.root_btn = QPushButton("Browse...")
         self.alarm_btn = QPushButton("Browse...")
@@ -166,7 +167,7 @@ class AppSettingsDialog(QDialog):
         row4 = QHBoxLayout()
         row4.addWidget(self.proc_log_edit, 1)
         row4.addWidget(self.proc_log_btn, 0)
-        form.addRow("Proc log dir (Gas usage)", row4)
+        form.addRow("ProcLog (Gas Usage / Heater Life)", row4)
 
         btns = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
         btns.accepted.connect(self._on_accept)
@@ -209,7 +210,7 @@ class AppSettingsDialog(QDialog):
             return
 
         if not proc_log_dir:
-            QMessageBox.warning(self, "Settings", "Enter the ProcLog folder for gas usage.")
+            QMessageBox.warning(self, "Settings", "Enter the ProcLog folder for Gas Usage and Heater Life.")
             return
         if Path(proc_log_dir).exists() and not Path(proc_log_dir).is_dir():
             QMessageBox.warning(self, "Settings", "Select a folder for the ProcLog path.")
@@ -4246,6 +4247,8 @@ class MainWindow(FluentWindow):
                                          onClick=self.plot_panel.show_history_dialog, selectable=False)
         self.navigationInterface.addItem("boatTimeline", FIF.HISTORY, "Boat Timeline",
                                          onClick=self.show_boat_timeline, selectable=False)
+        self.navigationInterface.addItem("heaterLife", FIF.IOT, "Heater Life",
+                                         onClick=self.show_heater_life, selectable=False)
         self.setMinimumSize(1000, 680)
         self.navigationInterface.setMinimumExpandWidth(850)
         self.navigationInterface.setExpandWidth(188)
@@ -4259,6 +4262,11 @@ class MainWindow(FluentWindow):
             self.setMicaEffectEnabled(False)
         apply_chrome_input_styles(self)
 
+
+    def show_heater_life(self):
+        dialog = HeaterLifeDialog(self.proc_log_dir, self)
+        dialog.exec()
+        dialog.deleteLater()
 
     def show_boat_timeline(self):
         settings = QSettings("DFAM", "LogPlotter")
@@ -4445,7 +4453,7 @@ def main():
     alarm_dir = r"C:\hmi\System\AlarmHistoryLog"
     # history_dir = r"D:\01. 업무자료\01. PROJECT\00. 개인PJT\02. 공정로그 및 알람 분석\02. 테스트로그\RecipeHistoryLog"
     history_dir = r"C:\hmi\System\RecipeHistoryLog"
-    proc_log_dir = DEFAULT_PROC_LOG_DIR  # 월별 가스 사용량 집계 전용 로그 경로
+    proc_log_dir = DEFAULT_PROC_LOG_DIR
 
     win = MainWindow(
         root_dir=root_dir,

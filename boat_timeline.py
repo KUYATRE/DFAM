@@ -164,7 +164,12 @@ class TimelineModel(QAbstractTableModel):
         self.previous_boat_end = previous_boat_end
         self.lanes = []
         self.lane_gaps = []
-        for name in sorted(groups, key=lambda v: (len(v), v)):
+        names = sorted(groups, key=lambda v: (len(v), v))
+        if not by_tube:
+            latest = {name: max((run.end for track in tracks for _, run in track),
+                                default=datetime.min) for name, tracks in groups.items()}
+            names.sort(key=latest.get, reverse=True)
+        for name in names:
             for i, track in enumerate(groups[name]):
                 self.lanes.append((name, track))
                 self.lane_gaps.append(gaps.get(name, ()) if i == 0 else ())

@@ -263,6 +263,20 @@ class BoatHistoryTests(unittest.TestCase):
                          [BoatGap(first, last)])
         self.assertNotIn(last, index.previous_boat_end)
 
+    def test_boat_order_follows_latest_visible_end_and_tube_order_stays_numeric(self):
+        self.write("TUBE06", "a.csv",
+                   "1,ZZ,1,R,1,,,2026-11-27 01:00:00,2026-11-27 09:00:00,NORMAL\n"
+                   "2,AA,1,R,1,,,2026-11-27 06:00:00,2026-11-27 06:30:00,ABORT\n")
+        dialog = BoatTimelineDialog(self.root)
+        self.addCleanup(self.close_dialog, dialog)
+        self.wait_loaded(dialog)
+        model = dialog.timeline_model
+        self.assertEqual([name for name, _ in model.lanes], ["ZZ", "33", "0012", "AA"])
+        dialog.abort_only.setChecked(True)
+        self.assertEqual([name for name, _ in model.lanes], ["0012", "AA"])
+        dialog.view_mode.setCurrentText("Tube 기준")
+        self.assertEqual([name for name, _ in model.lanes], ["TUBE01", "TUBE02", "TUBE06"])
+
     def test_tube_labels_filters_and_timing_editor(self):
         settings = QSettings(str(self.root / "test.ini"), QSettings.IniFormat)
         with patch("boat_timeline.QSettings", return_value=settings):
