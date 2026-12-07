@@ -12,6 +12,7 @@ from gas_usage_dialog import GasUsageDialog
 from latest_tube_logs import LatestTubeDialog, parse_log_filename
 from boat_timeline import BoatTimelineDialog
 from heater_life_dialog import HeaterLifeDialog
+from heater_monitor import HeaterMonitor
 
 from PySide6.QtGui import (
     QIcon, QAction, QPainter, QColor, QPen, QCursor, QBrush, QPainterPath
@@ -40,7 +41,7 @@ from PySide6.QtCharts import (
     QPieSeries
 )
 
-from qfluentwidgets import (FluentWindow, FluentIcon as FIF, NavigationItemPosition,
+from qfluentwidgets import (FluentWindow, FluentIcon as FIF, NavigationItemPosition, DotInfoBadge,
     PushButton as QPushButton, PrimaryPushButton, LineEdit as QLineEdit,
     CheckBox as QCheckBox, TableWidget as QTableWidget, TreeView as QTreeView,
     ListWidget as QListWidget, TableView, DateTimeEdit as QDateTimeEdit, DoubleSpinBox as QDoubleSpinBox,
@@ -4248,8 +4249,17 @@ class MainWindow(FluentWindow):
                                          onClick=self.plot_panel.show_history_dialog, selectable=False)
         self.navigationInterface.addItem("boatTimeline", FIF.HISTORY, "Boat Timeline",
                                          onClick=self.show_boat_timeline, selectable=False)
-        self.navigationInterface.addItem("heaterLife", FIF.IOT, "Heater Life",
-                                         onClick=self.show_heater_life, selectable=False)
+        heater_item = self.navigationInterface.addItem("heaterLife", FIF.IOT, "Heater Life",
+                                                      onClick=self.show_heater_life, selectable=False)
+        self.heater_button = heater_item.itemWidget
+        self.heater_badge = DotInfoBadge.error(parent=self.heater_button)
+        self.heater_badge.setFixedSize(9, 9)
+        badge_layout = QHBoxLayout(self.heater_button)
+        badge_layout.setContentsMargins(0, 3, 4, 0)
+        badge_layout.addWidget(self.heater_badge, 0, Qt.AlignRight | Qt.AlignTop)
+        self.heater_monitor = HeaterMonitor(self)
+        self.heater_monitor.alertsChanged.connect(self.set_heater_badge)
+        self.set_heater_badge(0, 0)
         self.setMinimumSize(1000, 680)
         self.navigationInterface.setMinimumExpandWidth(850)
         self.navigationInterface.setExpandWidth(188)
@@ -4263,6 +4273,12 @@ class MainWindow(FluentWindow):
             self.setMicaEffectEnabled(False)
         apply_chrome_input_styles(self)
 
+
+    def set_heater_badge(self, suspected, held):
+        self.heater_badge.setVisible(bool(suspected or held))
+        text = f"Heater Life · 이상 의심 {suspected}개 · 판정 보류 {held}개" if suspected or held else "Heater Life"
+        self.heater_button.setToolTip(text)
+        self.heater_button.setAccessibleDescription(text)
 
     def show_heater_life(self):
         dialog = HeaterLifeDialog(self.root_dir, self)
@@ -4335,6 +4351,7 @@ class MainWindow(FluentWindow):
         self.plot_panel._history_df_cache = None
         self.plot_panel._history_cache_root = None
         self.plot_panel._history_cache_history_dir = None
+        self.heater_monitor.set_sources(self.root_dir, self.history_dir)
 
     def open_settings_dialog(self):
         if self.gas_page.worker is not None:
@@ -4370,6 +4387,7 @@ class MainWindow(FluentWindow):
             event.ignore()
             QTimer.singleShot(100, self.close)
             return
+        self.heater_monitor.stop()
         super().closeEvent(event)
 
     def on_tree_search_changed(self, text: str):

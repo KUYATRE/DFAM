@@ -376,6 +376,100 @@ class UiTests(unittest.TestCase):
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication([])
 
+    def test_closed_dashboard_monitors_minimized_window_and_reuses_alarms(self):
+        import subprocess
+        import sys
+
+        # Native window activation and the Windows taskbar require their own QApplication.
+        tests = Path(__file__).resolve().parent
+        env = dict(os.environ, PYTHONPATH=os.pathsep.join((str(tests), os.environ.get("PYTHONPATH", ""))))
+        if sys.platform == "win32":
+            env["QT_QPA_PLATFORM"] = "windows"
+        subprocess.run(
+            [sys.executable, "-m", "unittest", "test_heater_life.UiTests.check_minimized_alarm"],
+            cwd=tests.parent, env=env, check=True, timeout=90,
+        )
+
+    def check_minimized_alarm(self):
+        from PySide6.QtCore import QCoreApplication, QEvent, QSettings
+        from main import MainWindow
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            prefs = QSettings(str(root / "paths.ini"), QSettings.IniFormat)
+            for day in range(5):
+                trace(day).to_csv(root / f"r{day}.csv", index=False)
+            with patch("main.QSettings", return_value=prefs), patch("heater_monitor.database_path", return_value=root / "diag.db"):
+                window = MainWindow(root, root, root, root)
+            monitor = window.heater_monitor
+
+            def wait_for_scan():
+                deadline = monotonic() + 12
+                while monitor.worker and monotonic() < deadline:
+                    QTest.qWait(10)
+                self.assertIsNone(monitor.worker)
+
+            try:
+                window.showMinimized()
+                with patch.object(QApplication, "alert", wraps=QApplication.alert) as flash:
+                    QTest.qWait(25)
+                    wait_for_scan()
+                    self.assertTrue(window.isMinimized())
+                    self.assertFalse(window.heater_badge.isHidden())
+                    self.assertIn("판정 보류 1개", window.heater_button.toolTip())
+                    self.assertEqual(flash.call_count, 1)
+                    with patch("heater_monitor.scan", wraps=scan) as extract:
+                        monitor.timer.timeout.emit()
+                        dialog = HeaterLifeDialog(root, window)
+                        wait_for_scan()
+                        self.assertEqual(dialog.locations[0].state, HOLD)
+                        self.assertIsNone(dialog.worker)
+                        dialog.reject()
+                        dialog.deleteLater()
+                        extract.assert_not_called()
+                    flash.assert_called_once_with(window)
+                    for day in range(5, 8):
+                        trace(day, rate=11).to_csv(root / f"r{day}.csv", index=False)
+                    monitor.timer.timeout.emit()
+                    wait_for_scan()
+                    self.assertIn("이상 의심 1개", window.heater_button.toolTip())
+                    self.assertEqual(flash.call_count, 2)
+                    trace(8).to_csv(root / "r8.csv", index=False)
+                    monitor.poll()
+                    wait_for_scan()
+                    self.assertTrue(window.heater_badge.isHidden())
+                    self.assertEqual(flash.call_count, 2)
+            finally:
+                window.close()
+                window.deleteLater()
+                QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+
+    def test_alarm_from_previous_folder_does_not_reappear_after_path_change(self):
+        from PySide6.QtCore import QCoreApplication, QEvent
+        from heater_monitor import HeaterMonitor
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            empty = root / "empty"
+            empty.mkdir()
+            trace().to_csv(root / "first.csv", index=False)
+            parent = QWidget()
+            parent.root_dir = parent.history_dir = root
+            monitor = HeaterMonitor(parent, root / "diag.db")
+            updates = []
+            monitor.alertsChanged.connect(lambda s, h: updates.append((s, h)))
+            monitor.poll()
+            monitor.set_sources(empty, empty)
+            deadline = monotonic() + 10
+            while monitor.worker and monotonic() < deadline:
+                QTest.qWait(10)
+            self.assertIsNone(monitor.worker)
+            self.assertFalse(updates)
+            self.assertFalse(monitor.alerts)
+            monitor.stop()
+            parent.deleteLater()
+            QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+
     def test_step_settings_migrate_and_round_trip_global_and_zone(self):
         with patch("heater_settings.QSettings") as prefs:
             saved = prefs.return_value

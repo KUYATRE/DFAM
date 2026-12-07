@@ -5,12 +5,12 @@ import sqlite3
 from collections import Counter
 from contextlib import closing
 from pathlib import Path
-from threading import Event
 
 from PySide6.QtCharts import QChart, QChartView
-from PySide6.QtCore import QDateTime, QObject, QStandardPaths, Qt, QThreadPool, Signal
+from PySide6.QtCore import QDateTime, Qt, QThreadPool
 from PySide6.QtGui import QColor, QPainter
 from PySide6.QtWidgets import (
+    QApplication,
     QDateTimeEdit,
     QDialog,
     QFormLayout,
@@ -25,7 +25,6 @@ from PySide6.QtWidgets import (
 from qfluentwidgets import PlainTextEdit as QPlainTextEdit
 from qfluentwidgets import qconfig
 
-from background_work import background_resources
 from fluent_ui import FluentComboBox as QComboBox
 from fluent_ui import FluentLineEdit as QLineEdit
 from gas_usage_cache import source_stamp
@@ -40,7 +39,8 @@ from heater_baseline import (
     replay_at,
 )
 from heater_charts import reference_duration, trace_chart, trend_chart
-from heater_life import digest, load_trace, scan
+from heater_life import digest, load_trace
+from heater_monitor import HeaterScan, database_path, latest_locations
 from heater_log_review import choose_low_response, low_response_windows, show_window_log
 from heater_reference_dialog import ReferenceDialog
 from heater_selection import limit
@@ -48,71 +48,13 @@ from heater_settings import SettingsDialog, dialog_actions, load_settings, save_
 from heater_widgets import TubeStatusCards, button, number, populate, state_color, status_counts, table
 
 
-class HeaterScan(QObject):
-    progress = Signal(str)
-    finished = Signal(object, object, str)
-    # Reuse a completed evaluation when reopening an unchanged source and reference set.
-    snapshot = None
-
-    def __init__(self, root, cfg, db_path, history_dir, extra):
-        super().__init__()
-        self.root, self.cfg, self.db_path = root, cfg, db_path
-        self.history_dir, self.extra = history_dir, extra
-        self.cancelled = Event()
-
-    def run(self):
-        try:
-            with background_resources(), closing(connect(self.db_path)) as db:
-                rows, issues = scan(
-                    self.root, self.cfg, db, self.cancelled.is_set, self.progress.emit, self.history_dir, self.extra
-                )
-                db.commit()
-                if self.cancelled.is_set():
-                    return
-                revisions = tuple(
-                    db.execute("SELECT max(id) FROM " + name + " WHERE root=?", (str(self.root),)).fetchone()[0]
-                    for name in ("spike_baselines", "heater_replacements")
-                )
-                signature = (
-                    self.root,
-                    self.db_path,
-                    self.cfg,
-                    revisions,
-                    tuple((r.path, r.stamp, r.group(), r.idle_hours) for r in rows),
-                )
-                cached = HeaterScan.snapshot
-                if cached is not None and cached[0] == signature:
-                    results = cached[1]
-                else:
-                    results = assess(rows, db, self.root, self.cfg)
-                    # First-open automatic creation can change the revision during assess().
-                    revisions = (
-                        db.execute(
-                            "SELECT max(id) FROM spike_baselines WHERE root=?", (str(self.root),)
-                        ).fetchone()[0],
-                        revisions[1],
-                    )
-                    HeaterScan.snapshot = (*signature[:3], revisions, signature[4]), results
-            error = ""
-        except Exception as exc:  # noqa: BLE001 - propagate worker failures to the dialog.
-            results, issues, error = [], [], str(exc)
-        if not self.cancelled.is_set():
-            self.finished.emit(results, issues, error)
-
-
 class HeaterLifeDialog(QDialog):
     def __init__(self, root, parent=None, *, database=None):
         super().__init__(parent)
         self.root = Path(root).resolve()
         self.cfg = load_settings(self.root)
-        self.db_path = (
-            Path(database)
-            if database
-            else Path(QStandardPaths.writableLocation(QStandardPaths.GenericDataLocation))
-            / "DFAM"
-            / "HeaterDiagnostics"
-            / "diagnostics.sqlite3"
-        )
+        self.monitor = getattr(parent, "heater_monitor", None) if database is None else None
+        self.db_path = self.monitor.db_path if self.monitor else (Path(database) if database else database_path())
         self.history_dir = getattr(parent, "history_dir", self.root / "RecipeHistoryLog")
         panel = getattr(parent, "plot_panel", None)
         current = getattr(panel, "csv_path", None) if getattr(panel, "_mode", "single") == "single" else None
@@ -128,7 +70,7 @@ class HeaterLifeDialog(QDialog):
         self.scope.addItem("위치별 최신 Run")
         if self.opened:
             self.scope.addItem("열린 Run · " + self.opened.name)
-            self.scope.setCurrentIndex(1)
+            self.scope.setCurrentIndex(0 if self.monitor and self.monitor.alerts else 1)
         self.scope.currentIndexChanged.connect(self.overview)
         bar.addWidget(self.scope)
         bar.addStretch()
@@ -213,6 +155,9 @@ class HeaterLifeDialog(QDialog):
         self.tabs.addTab(detail, "Zone 상세")
         self.tabs.setTabEnabled(1, False)
         qconfig.themeChangedFinished.connect(self.refresh_dashboard_colors)
+        if self.monitor:
+            self.monitor.finished.connect(self.monitor_finished)
+            self.monitor.progress.connect(self.monitor_progress)
         self.load()
 
     def load(self):
@@ -225,10 +170,25 @@ class HeaterLifeDialog(QDialog):
         self.config_btn.setEnabled(False)
         self.tabs.setCurrentIndex(0)
         self.tabs.setEnabled(False)
+        if self.monitor:
+            self.worker = self.monitor
+            self.monitor.request(self.cfg, self.opened)
+            return
         self.worker = HeaterScan(self.root, self.cfg, self.db_path, self.history_dir, self.opened)
         self.worker.progress.connect(self.status.setText, Qt.QueuedConnection)
         self.worker.finished.connect(self.loaded, Qt.QueuedConnection)
         QThreadPool.globalInstance().start(self.worker.run)
+
+    def monitor_progress(self, message):
+        if self.worker:
+            self.status.setText(message)
+
+    def monitor_finished(self, items, issues, error):
+        if self.worker or (
+            not error and items is not self.items and self.tabs.currentIndex() == 0
+            and QApplication.activeModalWidget() in (None, self)
+        ):
+            self.loaded(items, issues, error)
 
     def loaded(self, items, issues, error):
         self.worker = None
@@ -250,17 +210,10 @@ class HeaterLifeDialog(QDialog):
         self.tabs.setTabEnabled(1, False)
         self.tabs.setCurrentIndex(0)
         self.selected = None
-        rank = {SUSPECT: 2, NORMAL: 1, HOLD: 0}
-        locations = {}
-        for a in self.items:
-            r = a.row
-            if self.scope.currentIndex() == 1 and (self.root / r.path) != self.opened:
-                continue
-            key = r.tube, r.zone
-            prev = locations.get(key)
-            if prev is None or (r.start, rank[a.state]) > (prev.row.start, rank[prev.state]):
-                locations[key] = a
-        self.locations = sorted(locations.values(), key=lambda a: (-rank[a.state], a.row.tube, a.row.zone))
+        items = self.items
+        if self.scope.currentIndex() == 1:
+            items = (a for a in items if (self.root / a.row.path) == self.opened)
+        self.locations = latest_locations(items)
         populate(
             self.over,
             [(a.row.tube, a.row.zone, a.row.start, a.row.condition(), a.state, a.evidence) for a in self.locations],
@@ -506,6 +459,8 @@ class HeaterLifeDialog(QDialog):
                 ).fetchone()[0]
             if new_count == 1 and old_epoch == latest_epoch:
                 HeaterScan.snapshot = (*cached[0][:3], (new_version, latest_epoch), cached[0][4]), self.items
+        if self.monitor:
+            self.monitor.reference_changed(self.items)
         self.overview()
         self.open_details(updated[(focus.row.path, scope[0])])
         self.status.setText(f"기준선 반영 · 해당 비교 조건의 {len(updated)} Run 재평가")
@@ -645,6 +600,11 @@ class HeaterLifeDialog(QDialog):
         )
 
     def done(self, result):
-        if self.worker:
+        if self.monitor:
+            self.monitor.finished.disconnect(self.monitor_finished)
+            self.monitor.progress.disconnect(self.monitor_progress)
+            if self.monitor.extra is not None:
+                self.monitor.request(self.cfg, None)
+        elif self.worker:
             self.worker.cancelled.set()
         super().done(result)

@@ -372,8 +372,7 @@ def shift_or_companion(path):
     )
 
 
-def scan(root, cfg, db, cancelled=lambda: False, progress=lambda s: None, history_dir=None, extra=None):
-    root = Path(root).resolve()
+def scan_sources(root, cancelled, history_dir, extra):
     aborts = abort_lookup(history_dir)
     files = []
     for folder, tube_folder, names in recipe_log_directories(root, cancelled):
@@ -395,6 +394,12 @@ def scan(root, cfg, db, cancelled=lambda: False, progress=lambda s: None, histor
         path = Path(extra).resolve()
         meta = run_metadata(path)
         files.append((path, meta, meta.tube if meta else path.parent.name))
+    return files, aborts, issues
+
+
+def scan(root, cfg, db, cancelled=lambda: False, progress=lambda s: None, history_dir=None, extra=None, *, sources=None):
+    root = Path(root).resolve()
+    files, aborts, issues = sources if sources is not None else scan_sources(root, cancelled, history_dir, extra)
     rows = []
     if db is not None:
         db.execute(
