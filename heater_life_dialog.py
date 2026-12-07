@@ -131,7 +131,7 @@ class HeaterLifeDialog(QDialog):
         self.resize(1080, 740)
         layout = QVBoxLayout(self)
         source = QHBoxLayout()
-        self.folder = PushButton("ProcLog 선택")
+        self.folder = PushButton("RecipeProcLog 선택")
         self.folder.clicked.connect(self.choose_folder)
         source.addWidget(self.folder)
         self.path_label = QLabel(str(self.root))
@@ -185,7 +185,7 @@ class HeaterLifeDialog(QDialog):
         self.load()
 
     def choose_folder(self):
-        path = QFileDialog.getExistingDirectory(self, "ProcLog 폴더", str(self.root))
+        path = QFileDialog.getExistingDirectory(self, "RecipeProcLog 폴더", str(self.root))
         if path:
             self.root = Path(path)
             self.path_label.setText(str(self.root))
@@ -204,7 +204,7 @@ class HeaterLifeDialog(QDialog):
         self.group.clear()
         self.select_group()
         self.issue_button.hide()
-        self.status.setText("ProcLog 확인 중…")
+        self.status.setText("RecipeProcLog 확인 중…")
         QThreadPool.globalInstance().start(QRunnable.create(self.worker.run))
 
     @Slot(object, object, str)
@@ -228,7 +228,7 @@ class HeaterLifeDialog(QDialog):
             self.channel.clear()
             for k in sorted(self.histories):
                 if (k.tube, k.recipe) == group:
-                    self.channel.addItem(f"{k.step} ({k.occurrence}) · SP {k.program} · Z{k.zone} {k.tc}", k)
+                    self.channel.addItem(f"{k.step} ({k.occurrence}) · SP {k.program} · {k.zone} {k.tc}", k)
         self.refresh_chart()
 
     def refresh_chart(self):
@@ -245,11 +245,11 @@ class HeaterLifeDialog(QDialog):
         self.chart_view.setChart(chart)
         old.deleteLater()
         rows = [(r.run, r.start, r.initial, r.target, r.peak, r.minutes, r.reach_minutes,
-                 r.rate, r.required, "도달" if r.reach_minutes is not None else "미도달")
+                 r.rate, r.required, "도달" if r.reach_minutes is not None else "미도달", str(r.source))
                 for r in reversed(history)]
         StepStatisticsDialog._fill(self.table, pd.DataFrame(rows, columns=[
             "Run", "Run 시작", "시작 °C", "목표 °C", "지속 최고 °C", "가열 구간 (분)", "도달 (분)",
-            "실측 °C/min", "필요 °C/min", "결과"]))
+            "실측 °C/min", "필요 °C/min", "결과", "Run 파일"]))
 
     def show_issues(self):
         box = QMessageBox(QMessageBox.Information, "Heater 로그 확인", self.issues[0], parent=self)

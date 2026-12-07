@@ -135,7 +135,8 @@ class AppSettingsDialog(QDialog):
         self.history_edit = QLineEdit(history_dir)
         self.proc_log_edit = QLineEdit(proc_log_dir)
         self.proc_log_edit.setPlaceholderText(DEFAULT_PROC_LOG_DIR)
-        self.proc_log_edit.setToolTip("ProcLog folder for Gas Usage and Heater Life.")
+        self.root_edit.setToolTip("RecipeProcLog folder for Process Logs and Heater Life.")
+        self.proc_log_edit.setToolTip("ProcLog folder for Gas Usage.")
 
         self.root_btn = QPushButton("Browse...")
         self.alarm_btn = QPushButton("Browse...")
@@ -167,7 +168,7 @@ class AppSettingsDialog(QDialog):
         row4 = QHBoxLayout()
         row4.addWidget(self.proc_log_edit, 1)
         row4.addWidget(self.proc_log_btn, 0)
-        form.addRow("ProcLog (Gas Usage / Heater Life)", row4)
+        form.addRow("ProcLog (Gas Usage)", row4)
 
         btns = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
         btns.accepted.connect(self._on_accept)
@@ -210,7 +211,7 @@ class AppSettingsDialog(QDialog):
             return
 
         if not proc_log_dir:
-            QMessageBox.warning(self, "Settings", "Enter the ProcLog folder for Gas Usage and Heater Life.")
+            QMessageBox.warning(self, "Settings", "Enter the ProcLog folder for Gas Usage.")
             return
         if Path(proc_log_dir).exists() and not Path(proc_log_dir).is_dir():
             QMessageBox.warning(self, "Settings", "Select a folder for the ProcLog path.")
@@ -4264,7 +4265,7 @@ class MainWindow(FluentWindow):
 
 
     def show_heater_life(self):
-        dialog = HeaterLifeDialog(self.proc_log_dir, self)
+        dialog = HeaterLifeDialog(self.root_dir, self)
         dialog.exec()
         dialog.deleteLater()
 

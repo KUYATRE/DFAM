@@ -47,23 +47,29 @@ _TUBE_FOLDER = re.compile(r"(?:TUBE\d+|(?:AR|RP)CVD\d+-\d+)\Z", re.I)
 _OTHER_LOG_FOLDERS = {"alarmhistorylog", "recipehistorylog", "recipedailyhistorylog", "proclog"}
 
 
-def scan_latest_runs(root: Path, cancelled: Event, excluded=()):
-    """Keep up to five runs for each (tube folder, recipe), and five overall."""
+def recipe_log_directories(root: Path, cancelled, excluded=()):
     if not root.is_dir():
         raise OSError(f"Process Logs folder is unavailable: {root}")
 
     def raise_error(error):
         raise error
 
-    groups = {}
     for folder, directories, files in root.walk(on_error=raise_error):
-        if cancelled.is_set():
-            return {}
+        if cancelled():
+            return
         directories[:] = [name for name in directories
                           if name.casefold() not in _OTHER_LOG_FOLDERS and folder / name not in excluded]
         relative = folder.relative_to(root)
         tube_folder = next((parent for parent in (relative, *relative.parents)
                             if _TUBE_FOLDER.fullmatch(parent.name)), None)
+        yield folder, tube_folder, files
+
+
+def scan_latest_runs(root: Path, cancelled: Event, excluded=()):
+    """Keep up to five runs for each (tube folder, recipe), and five overall."""
+    groups = {}
+    for folder, tube_folder, files in recipe_log_directories(root, cancelled.is_set, excluded):
+        relative = folder.relative_to(root)
         if tube_folder is not None:
             groups.setdefault(str(tube_folder), {})
         for name in files:

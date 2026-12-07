@@ -55,6 +55,11 @@ git worktree add --detach ../DFAM-v2.17 v2.17
 
 ## 변경 이력
 
+### v3.18.1 — 2026-12-07
+
+- Heater Life의 기본 경로를 Process Logs의 `root_dir`로 바로잡았다. RecipeProcLog 파일 하나를 Run 하나로 읽고, 같은 장비·Tube·레시피 안에서 CSV 첫 측정 시각순으로 승온 속도와 잔여 Run 추이를 비교한다.
+- 번호형 Zone과 FN·FCF 등 위치 이름으로 기록된 Spike·Profile TC를 지원한다. 상세 표에는 원본 Run 파일 경로를 표시한다.
+
 ### v3.18.0 — 2026-12-06
 
 - Boat 타임라인은 조회 조건에 맞는 마지막 공정 종료 시각이 최근인 Boat부터 표시한다. 대기 구간만 있는 Boat는 아래에 놓고 Tube 보기의 기존 순서를 유지한다.

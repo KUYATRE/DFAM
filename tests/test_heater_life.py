@@ -3,6 +3,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import monotonic
 import unittest
+from unittest.mock import Mock, patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -36,16 +37,22 @@ class HeaterTests(unittest.TestCase):
 
     def save(self, rows):
         frame = pd.DataFrame(rows)
-        for hour, part in frame.groupby(frame["Time"].dt.hour // 8 * 8):
-            part.to_csv(self.root / f"TUBE01_261124_{hour}.csv", index=False, encoding="cp949")
+        for job, part in frame.groupby(frame["Step Name"].eq("Process Start").cumsum()):
+            recipe = part["Recipe Name"].iloc[0]
+            end = part["Time"].iloc[-1]
+            path = self.root / f"TUBE01_{recipe}_{job}_{end:%Y%m%d_%H%M%S}.csv"
+            part.to_csv(path, index=False, encoding="cp949")
 
     def history(self):
         data, issues = analyze_folder(self.root, tolerance=0)
         return {k.tc: values for k, values in data.items()}, issues
 
-    def test_decline_and_crossing_from_complete_runs_spanning_shift_boundary(self):
+    def test_decline_and_crossing_from_individual_recipe_files(self):
+        base = self.root
         for ramp in (True, False):
             with self.subTest(ramp=ramp):
+                self.root = base / str(ramp)
+                self.root.mkdir()
                 rows = []
                 for i, seconds in enumerate((30, 34, 40, 48)):
                     rows += run_rows(self.start + pd.Timedelta(minutes=3 * i), seconds, ramp)
@@ -95,6 +102,46 @@ class HeaterTests(unittest.TestCase):
         self.assertLess(data["Spike"][-1].peak, 100)
         self.assertEqual(forecast(data["Spike"]).count, 1)
         self.assertEqual(len(issues), 2)
+
+    def test_file_boundaries_named_zones_actual_start_order_and_equipment(self):
+        for machine in ("A", "B", "RecipeHistoryLog"):
+            directory = self.root / machine / "TUBE01" / "2026"
+            directory.mkdir(parents=True)
+            for i, file_time in enumerate(("100300", "100200")):
+                rows = run_rows(self.start + pd.Timedelta(minutes=2 * i), 40)[1:-1]
+                frame = pd.DataFrame(rows).drop(columns=["Recipe Name"])
+                frame.columns = [c.replace("ZONE1", "FCF") for c in frame.columns]
+                path = directory / f"TUBE01_R_A_7_20261124_{file_time}.csv"
+                frame.to_csv(path, index=False)
+                if i == 1 and machine == "A":
+                    frame.to_csv(directory.parent / path.name, index=False)
+        (self.root / "TUBE01_261124_0.csv").write_text("Time,bad\n")
+        data, issues = analyze_folder(self.root)
+        self.assertEqual(len(issues), 1)
+        self.assertIn("중복", issues[0])
+        self.assertEqual({c.tube for c in data}, {str(Path(m, "TUBE01")) for m in ("A", "B")})
+        for channel, readings in data.items():
+            self.assertEqual((channel.zone, channel.recipe), ("FCF", "R_A"))
+            self.assertEqual([r.run for r in readings], [1, 2])
+            self.assertLess(readings[0].start, readings[1].start)
+            self.assertTrue(readings[0].source.name.endswith("100300.csv"))
+
+    def test_heater_menu_uses_current_process_logs_root(self):
+        from main import MainWindow
+        window = Mock(root_dir=self.root, proc_log_dir=self.root / "ProcLog")
+        with patch("main.HeaterLifeDialog") as dialog:
+            MainWindow.show_heater_life(window)
+            dialog.assert_called_once_with(self.root, window)
+
+    def test_register_named_recipe_channels(self):
+        frame = pd.DataFrame(run_rows(self.start, 40))
+        frame.rename(columns={"Recipe Name": "RTW1_Recipe Name", "Step No": "RTI1_Recipe Step Number",
+                              "ZONE1(SP)": "RTI1_SET POINT Z1", "ZONE1(Spike)": "RTI1_STC1",
+                              " ZONE1(Profile)": "RTI1_PTC1"}, inplace=True)
+        frame.to_csv(self.root / "T1_R_0_20261124_080030.csv", index=False)
+        data, issues = analyze_folder(self.root, tolerance=0)
+        self.assertFalse(issues)
+        self.assertEqual({(k.zone, k.tc) for k in data}, {("ZONE1", "Spike"), ("ZONE1", "Profile")})
 
     def test_stable_rates_and_new_recipe_conditions_do_not_project(self):
         rows = []

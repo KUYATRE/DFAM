@@ -10,7 +10,7 @@ from qfluentwidgets import (
     CalendarPicker, ScrollArea, FluentStyleSheet, setTheme, setThemeColor, setFontFamilies, Theme,
 )
 
-APP_VERSION = "3.18.0"
+APP_VERSION = "3.18.1"
 
 
 def configure_fluent(app):
@@ -174,8 +174,8 @@ class SettingsPage(ScrollArea):
         layout.addWidget(BodyLabel("Equipment log paths and application information", self))
         self.path_labels = {}
         for key, title, description in (
-            ("root_dir", "Process Logs", "RecipeProcLog files for plotting and comparing runs"),
-            ("proc_log_dir", "ProcLog", "Equipment logs for Gas Usage and Heater Life"),
+            ("root_dir", "Process Logs", "RecipeProcLog run files for Process Logs and Heater Life"),
+            ("proc_log_dir", "ProcLog", "Equipment logs for Gas Usage"),
             ("alarm_dir", "Alarm Logs", "Alarms recorded during process runs"),
             ("history_dir", "Run History", "Run history and statistics by date"),
         ):
