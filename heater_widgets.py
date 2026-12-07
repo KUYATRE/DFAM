@@ -1,8 +1,78 @@
 """Shared Fluent controls for heater diagnostic dialogs."""
 
-from PySide6.QtWidgets import QAbstractItemView, QHeaderView, QTableWidgetItem
+import re
+from collections import Counter, defaultdict
+from html import escape
+
+from PySide6.QtCore import Qt, Signal
+from PySide6.QtWidgets import (
+    QAbstractItemView,
+    QFrame,
+    QGridLayout,
+    QHeaderView,
+    QTableWidgetItem,
+    QVBoxLayout,
+    QWidget,
+)
+from qfluentwidgets import BodyLabel, CaptionLabel, CardWidget, ScrollArea, StrongBodyLabel
 from qfluentwidgets import PushButton as QPushButton
 from qfluentwidgets import TableWidget as QTableWidget
+
+from heater_baseline import HOLD, NORMAL, SUSPECT
+
+
+def numbered_name(text):
+    return [int(part) if part.isdecimal() else part.casefold() for part in re.split(r"(\d+)", text)]
+
+
+class TubeStatusCards(ScrollArea):
+    zoneActivated = Signal(object)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFrameShape(QFrame.NoFrame)
+        self.enableTransparentBackground()
+        self.setWidgetResizable(True)
+        self.hide()
+
+    def set_locations(self, locations):
+        groups = defaultdict(list)
+        for assessment in locations:
+            groups[assessment.row.tube].append(assessment)
+        content = QWidget()
+        grid = QGridLayout(content)
+        grid.setContentsMargins(0, 0, 10, 0)
+        grid.setAlignment(Qt.AlignTop)
+        for column in range(3):
+            grid.setColumnStretch(column, 1)
+        for index, tube in enumerate(sorted(groups, key=numbered_name)):
+            zones = groups[tube]
+            counts = Counter(a.state for a in zones)
+            suspects = sorted((a for a in zones if a.state == SUSPECT), key=lambda a: numbered_name(a.row.zone))
+            card = CardWidget(content)
+            layout = QVBoxLayout(card)
+            layout.setContentsMargins(12, 8, 12, 8)
+            layout.setSpacing(2)
+            title = StrongBodyLabel(card)
+            title.setTextFormat(Qt.PlainText)
+            title.setText(tube or "Tube 미확인")
+            title.setWordWrap(True)
+            layout.addWidget(title)
+            status = BodyLabel(card)
+            status.setWordWrap(True)
+            if suspects:
+                links = [f'<a href="{i}">{escape(a.row.zone)}</a>' for i, a in enumerate(suspects)]
+                status.setText("이상 의심 · " + ", ".join(links))
+                status.setTextInteractionFlags(Qt.TextBrowserInteraction)
+                status.linkActivated.connect(lambda link, rows=suspects: self.zoneActivated.emit(rows[int(link)]))
+            else:
+                status.setText("전체 판정 보류" if counts[HOLD] == len(zones) else "이상 의심 없음")
+            layout.addWidget(status)
+            layout.addWidget(CaptionLabel(f"정상 {counts[NORMAL]}개 · 판정 보류 {counts[HOLD]}개", card))
+            grid.addWidget(card, index // 3, index % 3)
+        self.setWidget(content)
+        self.setFixedHeight(min(220, grid.sizeHint().height() + 4))
+        self.setVisible(bool(groups))
 
 
 def number(value):

@@ -56,7 +56,7 @@ class Settings:
 
     def protocol(self):
         return [
-            "spike-v2",
+            "spike-v3-boat-steps",
             self.levels,
             self.tolerance,
             self.delay,
@@ -92,6 +92,7 @@ def canonical(name):
         return f"zone{match[1]}(mv)"
     for exp, key in [
         (r"rti\d+recipestepnumber", "stepno"),
+        (r"rt[wi]\d+recipestepname", "stepname"),
         (r"rtw\d+recipename", "recipename"),
         (r"tb\d+rbdtubeid", "tubeid"),
     ]:
@@ -210,6 +211,34 @@ def adjacent_outputs(zone, outputs):
     return [outputs[n] for n in names if n in outputs]
 
 
+def boat_step_bounds(frame, fields, sec):
+    """Return the analysis start (inclusive) and first Boat Out (exclusive), in Run seconds."""
+    if "stepname" not in fields:
+        return None, "Step 이름 태그 누락 · Boat In/Out 확인 불가"
+    names = frame[fields["stepname"]].astype("string").str.strip().str.casefold().replace("", pd.NA)
+    number_changes = pd.Series(False, index=frame.index)
+    if "stepno" in fields:
+        numbers = frame[fields["stepno"]].astype("string").str.strip().replace("", pd.NA).ffill().fillna("")
+        number_changes = numbers.ne(numbers.shift(fill_value=""))
+        segments = number_changes.cumsum()
+        # A step name can arrive after its number. Fill only within that numbered occurrence.
+        names = names.groupby(segments).ffill().fillna(names.groupby(segments).bfill())
+    else:
+        names = names.ffill()
+    markers = names.fillna("").str.replace(r"[\s_-]+", "", regex=True)
+    entries = np.flatnonzero(markers.eq("boatin"))
+    if not len(entries):
+        return None, "Boat In Step 미확인"
+    entry = entries[0]
+    exits = np.flatnonzero(markers.eq("boatout"))
+    stop = int(exits[0]) if len(exits) else len(sec)
+    changes = number_changes | markers.ne(markers.shift(fill_value=""))
+    after = np.flatnonzero(changes.iloc[entry + 1 : stop]) + entry + 1
+    if len(after) < 2:
+        return None, "Boat Out 전 Boat In 다다음 Step 미확보" if len(exits) else "Boat In 다다음 Step 미확보"
+    return (sec[after[1]], sec[stop] if len(exits) else np.inf), ""
+
+
 def extract_file(path, rel, tube, meta, cfg, stamp, aborted=False):
     if not tube:
         header = read_csv(path, nrows=0).columns
@@ -219,6 +248,7 @@ def extract_file(path, rel, tube, meta, cfg, stamp, aborted=False):
     overrides = cfg.mappings.get(tube, {})
     frame, fields, zones, times, bad_time = load_trace(path, overrides, cfg.log_columns)
     sec = (times - times.iloc[0]).dt.total_seconds().to_numpy()
+    bounds, step_issue = boat_step_bounds(frame, fields, sec)
     recipe = (
         first_value(frame, fields, "recipename")
         or (meta.recipe if meta else "")
@@ -261,7 +291,7 @@ def extract_file(path, rel, tube, meta, cfg, stamp, aborted=False):
             "recipe_group": recipe if cfg.split_recipe else "",
             "quality": "Tube ID 미확인"
             if not tube
-            else ("Recipe 미확인 · 동일 조건 지정 필요" if cfg.split_recipe and not recipe else ""),
+            else ("Recipe 미확인 · 동일 조건 지정 필요" if cfg.split_recipe and not recipe else step_issue),
         }
         out.extend(
             extract_zone(
@@ -274,6 +304,7 @@ def extract_file(path, rel, tube, meta, cfg, stamp, aborted=False):
                 adjacent_outputs(zone, outputs),
                 bad_time,
                 cutoff,
+                bounds,
             )
         )
     return out

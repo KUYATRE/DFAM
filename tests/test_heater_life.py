@@ -12,9 +12,19 @@ import numpy as np
 import pandas as pd
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QWidget
-from qfluentwidgets import PushButton, Theme, setTheme
+from qfluentwidgets import BodyLabel, CardWidget, PushButton, Theme, setTheme
 
-from heater_baseline import HOLD, NORMAL, SUSPECT, add_replacement, assess, connect, previous_approvals, register
+from heater_baseline import (
+    HOLD,
+    NORMAL,
+    SUSPECT,
+    Assessment,
+    add_replacement,
+    assess,
+    connect,
+    previous_approvals,
+    register,
+)
 from heater_charts import reference_duration
 from heater_life import Settings, extract_file, load_trace, scan, tags_for
 from heater_life_dialog import HeaterLifeDialog
@@ -30,7 +40,8 @@ def trace(day=0, rate=18, mv=80, initial=704, repeats=1, with_cap=False):
             "Time": pd.Timestamp("2025-01-01") + pd.Timedelta(days=day) + pd.to_timedelta(sec, unit="s"),
             "Tube ID": "T1",
             "Recipe Name": "A",
-            "Step No": 1,
+            "Step No": np.where(sec == 0, 10, np.where(sec == 1, 20, 1)),
+            "Step Name": np.where(sec == 0, "Boat In", np.where(sec == 1, "Load", "Ramp")),
             "ZONE1(Spike)": initial + (phases - 11) * rate / 60,
             "ZONE1(MV)": np.where(phases >= 1, mv, 30),
             "ZONE1(SP)": 900,
@@ -106,6 +117,43 @@ class Diagnostics(unittest.TestCase):
         self.assertTrue(self.rows(d)[0].eligible())
         info = reference_duration(load_trace(self.root / "run.csv", {}), rows[0], rows[0].windows[0], self.cfg)
         self.assertIn("PV 누락", info)
+
+    def test_window_step_evidence_includes_transitions_and_missing_tags(self):
+        day = trace()
+        day.loc[20:39, ["Step No", "Step Name"]] = [2, "Hold"]
+        day.loc[42:, ["Step No", "Step Name"]] = [3, "Outside"]
+        row = self.rows(day)[0]
+        window = row.windows[0]
+        raw = load_trace(self.root / "run.csv", {})
+        label = reference_duration(raw, row, window, self.cfg)
+        self.assertIn("분석창 Step 1 Ramp → 2 Hold → 1 Ramp", label)
+        self.assertNotIn("Outside", label)
+        day.drop(columns=["Step No", "Step Name"]).to_csv(self.root / "run.csv", index=False)
+        raw = load_trace(self.root / "run.csv", {})
+        self.assertIn("분석창 Step 미확인", reference_duration(raw, row, row.windows[0], self.cfg))
+
+    def test_boat_step_boundaries_for_training_and_diagnosis(self):
+        day = trace(repeats=5)
+        day["Step No"], day["Step Name"] = 2, "Boat In"
+        day.loc[40:58, ["Step No", "Step Name"]] = [4, "Boat In Heat Up"]
+        day.loc[59:136, ["Step No", "Step Name"]] = [6, "Boat In Heat Up"]
+        day.loc[137:174, ["Step No", "Step Name"]] = [8, "BoAt_oUt"]
+        day.loc[175:, ["Step No", "Step Name"]] = [9, "End"]
+        # Name arrives one sample late. The first sample of step 8 is already Boat Out.
+        day.loc[137, "Step Name"] = ""
+        row = self.rows(day)[0]
+        self.assertEqual([(w["begin"], w["end"]) for w in row.windows], [(59, 89)])
+        self.assertIn("이전 분석창", row.exclusions[0][2])
+        # [107,137] touches Boat Out, and two more windows start after the cutoff.
+        self.assertEqual(sum("Boat Out" in e[2] for e in row.exclusions), 3)
+        self.assertTrue(row.eligible())
+        self.assertIn("Step 이름 태그 누락", self.rows(day.drop(columns=["Step Name"]))[0].quality)
+        self.assertIn("Boat In Step 미확인", self.rows(day.iloc[40:])[0].quality)
+        self.assertIn("다다음 Step 미확보", self.rows(day.iloc[:59])[0].quality)
+        named = day.drop(columns=["Step No"]).copy()
+        named.loc[59:136, "Step Name"] = "Ramp"
+        named.loc[137, "Step Name"] = "Boat Out"
+        self.assertEqual([w["begin"] for w in self.rows(named)[0].windows], [59])
 
     def test_mv_break_gap_and_sensor_failures(self):
         cases = []
@@ -267,6 +315,50 @@ class UiTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication([])
+
+    def test_tube_cards_match_scope_and_link_to_the_suspected_zone(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / "open.csv"
+            trace().to_csv(path, index=False)
+            original = extract_file(path, path.name, "TUBE2", None, Settings(), "stamp", False)[0]
+            parent = QWidget()
+            parent.plot_panel = type("Panel", (), {"csv_path": path})()
+            with patch.object(HeaterLifeDialog, "load", lambda self: None):
+                dlg = HeaterLifeDialog(root, parent, database=root / "test.sqlite")
+
+            def result(tube, zone, state, **changes):
+                return Assessment(replace(original, tube=tube, zone=zone, **changes), state=state)
+
+            rows = [
+                result("TUBE2", "ZONE10", SUSPECT),
+                result("TUBE2", "ZONE2", NORMAL),
+                result("TUBE2", "ZONE2", SUSPECT, level=90),
+                result("TUBE2", "FN", HOLD),
+                result("TUBE10", "ZONE3", HOLD, path="other.csv"),
+                result("TUBE2", "ZONE10", NORMAL, path="latest.csv", start="2025-02-01"),
+            ]
+            dlg.loaded(rows, [], "")
+
+            def cards():
+                return dlg.tube_cards.widget().findChildren(CardWidget)
+
+            self.assertEqual(len(cards()), 1)
+            status = cards()[0].findChild(BodyLabel)
+            self.assertLess(status.text().index("ZONE2"), status.text().index("ZONE10"))
+            self.assertEqual(status.text().count("ZONE2"), 1)
+            status.linkActivated.emit("1")
+            self.assertIs(dlg.selected, rows[0])
+            self.assertEqual(dlg.tabs.currentIndex(), 1)
+            dlg.scope.setCurrentIndex(0)
+            self.assertEqual(len(cards()), 2)
+            self.assertNotIn("ZONE10", cards()[0].findChild(BodyLabel).text())
+            self.assertEqual(cards()[1].findChild(BodyLabel).text(), "전체 판정 보류")
+            dlg.loaded([], [], "")
+            self.assertTrue(dlg.tube_cards.isHidden())
+            self.assertFalse(cards())
+            dlg.reject()
+            parent.deleteLater()
 
     def test_automatic_baseline_editor_replays_only_selected_zone(self):
         from PySide6.QtCore import Qt

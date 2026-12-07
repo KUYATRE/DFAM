@@ -43,7 +43,7 @@ from heater_life import digest, load_trace, scan
 from heater_reference_dialog import ReferenceDialog
 from heater_selection import limit
 from heater_settings import SettingsDialog, dialog_actions, load_settings, save_settings
-from heater_widgets import button, number, populate, table
+from heater_widgets import TubeStatusCards, button, number, populate, table
 
 
 class HeaterScan(QObject):
@@ -142,6 +142,9 @@ class HeaterLifeDialog(QDialog):
         pane = QVBoxLayout(overview)
         self.summary = QLabel()
         pane.addWidget(self.summary)
+        self.tube_cards = TubeStatusCards()
+        self.tube_cards.zoneActivated.connect(self.open_details)
+        pane.addWidget(self.tube_cards)
         self.over = table(["Tube", "Zone", "최근 Run", "MV · 초기 열 조건", "상태", "판정 근거"])
         pane.addWidget(self.over)
         self.over.cellDoubleClicked.connect(self.open_location)
@@ -181,6 +184,8 @@ class HeaterLifeDialog(QDialog):
         raw_layout.addWidget(self.window_choice)
         raw_layout.addWidget(self.raw)
         self.reference = QLabel()
+        self.reference.setTextFormat(Qt.PlainText)
+        self.reference.setWordWrap(True)
         raw_layout.addWidget(self.reference)
         self.graph_tabs.addTab(raw_page, "Spike TC · MV 분석창")
         self.metrics = table(["지표", "현재값", "정상 중심값", "편차", "정상 변동폭", "EWMA", "판정 편차 기준"])
@@ -206,6 +211,7 @@ class HeaterLifeDialog(QDialog):
             return
         self.status.setText("RecipeProcLog 확인 중…")
         self.summary.clear()
+        self.tube_cards.hide()
         self.refresh_btn.setEnabled(False)
         self.config_btn.setEnabled(False)
         self.tabs.setCurrentIndex(0)
@@ -225,7 +231,7 @@ class HeaterLifeDialog(QDialog):
         self.selected = self.trace_key = self.trace = None
         self.status.setText(
             error
-            or f"시범 판정 기준 · MV 진입 후 {self.cfg.delay:g}초 지연 · {self.cfg.window:g}초 Spike TC 응답 · 정상 최소 {self.cfg.min_samples} Run · EWMA {self.cfg.alpha:g} · {self.cfg.consecutive}회 연속"
+            or f"Boat In 다다음 Step부터 Boat Out 직전까지 · MV 진입 후 {self.cfg.delay:g}초 지연 · {self.cfg.window:g}초 Spike TC 응답 · 시범 기준 {self.cfg.min_samples} Run · EWMA {self.cfg.alpha:g} · {self.cfg.consecutive}회 연속"
         )
         self.overview()
         if error:
@@ -246,6 +252,7 @@ class HeaterLifeDialog(QDialog):
             if prev is None or (r.start, rank[a.state]) > (prev.row.start, rank[prev.state]):
                 locations[key] = a
         self.locations = sorted(locations.values(), key=lambda a: (-rank[a.state], a.row.tube, a.row.zone))
+        self.tube_cards.set_locations(self.locations)
         counts = Counter(a.state for a in self.locations)
         self.summary.setText(
             f"{SUSPECT} {counts[SUSPECT]}개   ·   정상 {counts[NORMAL]}개   ·   판정 보류 {counts[HOLD]}개"
@@ -528,6 +535,25 @@ class HeaterLifeDialog(QDialog):
                         f"  {METRICS[k]}   {number(stat['center'])} ± {number(stat['spread'])}   n={stat['n']}"
                     )
                 lines.extend("  " + v["path"] for v in json.loads(b["sources"]))
+            current_groups = {row.group() for row in scope}
+            earlier = db.execute(
+                "SELECT id,grp,label,n,effective,stats,sources FROM spike_baselines "
+                "WHERE root=? AND tube=? AND zone=? ORDER BY id",
+                key,
+            )
+            older_lines = []
+            for b in earlier:
+                if b["grp"] in current_groups:
+                    continue
+                s = json.loads(b["sources"])[0]
+                rate = json.loads(b["stats"])["rate"]["center"]
+                older_lines.append(
+                    f"#{b['id']} {b['label']} · MV {s['mv_low']:g}~{s['mv_high']:g}% · "
+                    f"시작 Spike {s['tc_low']:g}~{s['tc_high']:g}°C · {rate:.2f}°C/min · "
+                    f"{b['n']} Run · {b['effective']} 이후"
+                )
+            if older_lines:
+                lines.extend(["\n이전 비교 조건의 Spike TC 기준선", *older_lines])
             lines.append("\n위치별 판정 이력 (최근 평가 시각순)")
             for h in db.execute(
                 "SELECT start,saved,baseline,state,evidence,epoch FROM spike_history WHERE root=? AND tube=? AND zone=? ORDER BY saved DESC,start DESC",

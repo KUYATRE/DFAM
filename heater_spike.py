@@ -136,7 +136,7 @@ def evaluate_window(sec, tc, mv, power, neighbors, a, b, cfg, bad_intervals, abo
     }, ""
 
 
-def extract_zone(base, cfg, sec, tc, mv, power, neighbors, bad_intervals, abort_at):
+def extract_zone(base, cfg, sec, tc, mv, power, neighbors, bad_intervals, abort_at, step_bounds):
     groups = defaultdict(list)
     exclusions = []
     reason = base.get("quality", "")
@@ -150,6 +150,13 @@ def extract_zone(base, cfg, sec, tc, mv, power, neighbors, bad_intervals, abort_
             in_band = (mv >= lo) & (mv <= hi)
             edges = np.flatnonzero(np.diff(np.r_[False, in_band, False])).reshape(-1, 2)
             for a, b in edges:
+                begin = sec[a] + cfg.delay
+                if begin < step_bounds[0]:
+                    exclusions.append([float(sec[a]), level, "Boat In 다다음 Step 이전 분석창"])
+                    continue
+                if begin + cfg.window >= step_bounds[1]:
+                    exclusions.append([float(sec[a]), level, "Boat Out 진입·이후 분석창"])
+                    continue
                 win, error = evaluate_window(sec, tc, mv, power, neighbors, a, b, cfg, bad_intervals, abort_at)
                 if win and cfg.neighbor_width and win["neighbor_mv"] is None:
                     error = "인접 Zone MV 미확인"

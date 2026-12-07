@@ -147,8 +147,19 @@ def reference_duration(trace, row, window, cfg):
     i = int(np.searchsorted(sec, window["begin"], side="right") - 1)
     columns = [fields[k] for k in ("stepno", "stepname") if k in fields and frame[fields[k]].notna().any()]
     if not columns:
-        return label + "Step 미확인"
-    same = frame[columns].fillna("").eq(frame[columns].fillna("").iloc[i]).all(axis=1).to_numpy()
+        return "Spike TC 분석창 Step 미확인 · " + label + "Step 미확인"
+    steps = frame[columns].fillna("")
+    # Match the inclusive timestamp bounds used for the Spike TC regression samples.
+    first = int(np.searchsorted(sec, window["begin"]))
+    stop = int(np.searchsorted(sec, window["end"], side="right"))
+    sequence = steps.iloc[first:stop]
+    changes = sequence.loc[sequence.ne(sequence.shift()).any(axis=1)]
+    labels = [
+        " ".join(str(v).strip() for v in values if str(v).strip()) or "미확인"
+        for values in changes.itertuples(index=False, name=None)
+    ]
+    label = "Spike TC 분석창 Step " + " → ".join(labels) + "\n" + label
+    same = steps.eq(steps.iloc[i]).all(axis=1).to_numpy()
     edges = np.flatnonzero(np.diff(np.r_[False, same, False])).reshape(-1, 2)
     a, b = next((a, b) for a, b in edges if a <= i < b)
     pv = vector(frame, zones.get(row.zone, {}), "pv")[a:b]
