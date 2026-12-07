@@ -81,6 +81,7 @@ def window_evidence(trace, row, window):
         bounds = "허용 시작 이상 · Boat Out 진입 전"
     clock = ticks.iloc[0]
     details = [
+        f"설정 분석 Step {row.analysis_step}" if row.analysis_step is not None else "분석 Step 설정 미기록",
         f"분석창 {clock + pd.to_timedelta(begin, unit='s')} ~ {clock + pd.to_timedelta(end, unit='s')} · {len(x)}샘플",
         f"Boat In {included('boatin', boat.entry)} · Boat Out {included('boatout', boat.out)} · {bounds}",
         f"Boat In 진입  {boundary(boat.entry)}\n허용 시작 (다다음 Step)  {boundary(boat.start)}\nBoat Out 진입  {boundary(boat.out)}",

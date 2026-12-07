@@ -43,12 +43,14 @@ class Settings:
     log_columns: dict = field(default_factory=dict)
     mappings: dict = field(default_factory=dict)
     conditions: dict = field(default_factory=dict)
+    analysis_step: int = 9
 
     def extraction(self, tube, path):
         return digest(
             [
                 "mv-quality-v1",
                 self.protocol(),
+                self.analysis_step,
                 self.mappings.get(tube, {}) if tube else self.mappings,
                 self.conditions.get(str(path), ""),
             ]
@@ -56,7 +58,7 @@ class Settings:
 
     def protocol(self):
         return [
-            "spike-v3-boat-steps",
+            "spike-v4-recipe-step",
             self.levels,
             self.tolerance,
             self.delay,
@@ -269,6 +271,11 @@ def extract_file(path, rel, tube, meta, cfg, stamp, aborted=False):
     frame, fields, zones, times, bad_time = load_trace(path, overrides, cfg.log_columns)
     sec = (times - times.iloc[0]).dt.total_seconds().to_numpy()
     bounds, step_issue = boat_step_bounds(frame, fields, sec)
+    step_numbers = (
+        pd.to_numeric(frame[fields["stepno"]], errors="coerce").to_numpy(dtype=float, na_value=np.nan)
+        if "stepno" in fields
+        else None
+    )
     recipe = (
         first_value(frame, fields, "recipename")
         or (meta.recipe if meta else "")
@@ -296,11 +303,13 @@ def extract_file(path, rel, tube, meta, cfg, stamp, aborted=False):
         power = vector(frame, spec, "power")
         if spec.get("unit") == "W":
             power = power / 1000
-        signature = digest([cfg.protocol(), spec.get("spike"), spec.get("mv")])
+        selected_step = int(spec.get("analysis_step", cfg.analysis_step))
+        signature = digest([cfg.protocol(), selected_step, spec.get("spike"), spec.get("mv")])
         base = {
             "path": str(rel),
             "tube": tube,
             "zone": zone,
+            "analysis_step": selected_step,
             "recipe": recipe,
             "start": str(times.iloc[0]),
             "end": str(times.iloc[-1]),
@@ -325,6 +334,7 @@ def extract_file(path, rel, tube, meta, cfg, stamp, aborted=False):
                 bad_time,
                 cutoff,
                 bounds,
+                step_numbers,
             )
         )
     return out

@@ -9,7 +9,7 @@ from threading import Event
 
 from PySide6.QtCharts import QChart, QChartView
 from PySide6.QtCore import QDateTime, QObject, QStandardPaths, Qt, QThreadPool, Signal
-from PySide6.QtGui import QPainter
+from PySide6.QtGui import QColor, QPainter
 from PySide6.QtWidgets import (
     QDateTimeEdit,
     QDialog,
@@ -23,6 +23,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 from qfluentwidgets import PlainTextEdit as QPlainTextEdit
+from qfluentwidgets import qconfig
 
 from background_work import background_resources
 from fluent_ui import FluentComboBox as QComboBox
@@ -44,7 +45,7 @@ from heater_log_review import choose_low_response, low_response_windows, show_wi
 from heater_reference_dialog import ReferenceDialog
 from heater_selection import limit
 from heater_settings import SettingsDialog, dialog_actions, load_settings, save_settings
-from heater_widgets import TubeStatusCards, button, number, populate, table
+from heater_widgets import TubeStatusCards, button, number, populate, state_color, status_counts, table
 
 
 class HeaterScan(QObject):
@@ -211,6 +212,7 @@ class HeaterLifeDialog(QDialog):
         pane.addLayout(bar)
         self.tabs.addTab(detail, "Zone 상세")
         self.tabs.setTabEnabled(1, False)
+        qconfig.themeChangedFinished.connect(self.refresh_dashboard_colors)
         self.load()
 
     def load(self):
@@ -238,7 +240,7 @@ class HeaterLifeDialog(QDialog):
         self.selected = self.trace_key = self.trace = None
         self.status.setText(
             error
-            or f"Boat In 다다음 Step부터 Boat Out 직전까지 · MV 진입 후 {self.cfg.delay:g}초 지연 · {self.cfg.window:g}초 Spike TC 응답 · 시범 기준 {self.cfg.min_samples} Run · EWMA {self.cfg.alpha:g} · {self.cfg.consecutive}회 연속"
+            or f"기본 분석 Step {self.cfg.analysis_step} · Boat In 다다음 Step부터 Boat Out 직전까지 · MV 진입 후 {self.cfg.delay:g}초 지연 · {self.cfg.window:g}초 Spike TC 응답 · 시범 기준 {self.cfg.min_samples} Run · EWMA {self.cfg.alpha:g} · {self.cfg.consecutive}회 연속"
         )
         self.overview()
         if error:
@@ -259,17 +261,24 @@ class HeaterLifeDialog(QDialog):
             if prev is None or (r.start, rank[a.state]) > (prev.row.start, rank[prev.state]):
                 locations[key] = a
         self.locations = sorted(locations.values(), key=lambda a: (-rank[a.state], a.row.tube, a.row.zone))
-        self.tube_cards.set_locations(self.locations)
-        counts = Counter(a.state for a in self.locations)
-        self.summary.setText(
-            f"{SUSPECT} {counts[SUSPECT]}개   ·   정상 {counts[NORMAL]}개   ·   판정 보류 {counts[HOLD]}개"
-        )
         populate(
             self.over,
             [(a.row.tube, a.row.zone, a.row.start, a.row.condition(), a.state, a.evidence) for a in self.locations],
         )
+        self.refresh_dashboard_colors()
         if self.locations:
             self.over.selectRow(0)
+
+    def refresh_dashboard_colors(self):
+        if self.worker:
+            return
+        self.tube_cards.set_locations(self.locations)
+        if not self.locations and self.summary.text() == "로그 분석 실패":
+            return
+        counts = Counter(a.state for a in self.locations)
+        self.summary.setText(status_counts(counts, (SUSPECT, NORMAL, HOLD)))
+        for i, assessment in enumerate(self.locations):
+            self.over.item(i, 4).setForeground(QColor(state_color(assessment.state)))
 
     def open_location(self, *_):
         idx = self.over.currentRow()

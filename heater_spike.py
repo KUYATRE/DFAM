@@ -39,6 +39,7 @@ class Response:
     windows: list = field(default_factory=list)
     exclusions: list = field(default_factory=list)
     idle_hours: float | None = None
+    analysis_step: int | None = None
 
     def group(self):
         return digest(
@@ -63,11 +64,13 @@ class Response:
         return self.rate is not None and not self.quality and not self.aborted
 
     def condition(self):
+        step = f"Step {self.analysis_step} · " if self.analysis_step is not None else ""
         if self.level is None:
-            return "비교 구간 없음"
+            return step + "비교 구간 없음"
         neighbor = "" if self.neighbor_band is None else f" · 인접 MV 대역 시작 {self.neighbor_band:g}%"
         return (
-            f"MV {self.mv_low:g}~{self.mv_high:g}% · 시작 Spike {self.tc_low:g}~{self.tc_high:g}°C"
+            step
+            + f"MV {self.mv_low:g}~{self.mv_high:g}% · 시작 Spike {self.tc_low:g}~{self.tc_high:g}°C"
             + (f" · {self.recipe_group}" if self.recipe_group else "")
             + f" · {self.mode}"
             + neighbor
@@ -136,26 +139,45 @@ def evaluate_window(sec, tc, mv, power, neighbors, a, b, cfg, bad_intervals, abo
     }, ""
 
 
-def extract_zone(base, cfg, sec, tc, mv, power, neighbors, bad_intervals, abort_at, step_bounds):
+def extract_zone(base, cfg, sec, tc, mv, power, neighbors, bad_intervals, abort_at, step_bounds, step_numbers):
     groups = defaultdict(list)
     exclusions = []
+    longest_hold = None
     reason = base.get("quality", "")
+    step = base["analysis_step"]
+    in_step = step_numbers == step if step_numbers is not None else np.zeros(len(sec), dtype=bool)
+    spans = np.flatnonzero(np.diff(np.r_[False, in_step, False])).reshape(-1, 2)
     if not np.isfinite(tc).any():
         reason = "Spike TC 태그 누락 또는 유효 측정값 없음"
     elif not np.isfinite(mv).any():
         reason = "MV 태그 누락 또는 유효 측정값 없음"
+    elif not reason and not len(spans):
+        reason = "Step 번호 태그 누락" if step_numbers is None else f"Step {step} 기록 없음 · Step 번호 확인"
     if not reason:
+        in_step &= (sec >= step_bounds[0]) & (sec < step_bounds[1])
+        if not in_step.any():
+            reason = f"Step {step}이 Boat In 다다음 Step ~ Boat Out 직전 범위 밖"
+    if not reason:
+        starts = sec[spans[:, 0]]
+        stops = np.r_[sec, np.inf][spans[:, 1]]
         for level in cfg.levels:
             lo, hi = max(0, level - cfg.tolerance), min(100, level + cfg.tolerance)
             in_band = (mv >= lo) & (mv <= hi)
             edges = np.flatnonzero(np.diff(np.r_[False, in_band, False])).reshape(-1, 2)
             for a, b in edges:
+                if in_step[a:b].any():
+                    duration = float(sec[min(b, len(sec) - 1)] - sec[a])
+                    longest_hold = max(longest_hold or 0, duration)
                 begin = sec[a] + cfg.delay
                 if begin < step_bounds[0]:
                     exclusions.append([float(sec[a]), level, "Boat In 다다음 Step 이전 분석창"])
                     continue
                 if begin + cfg.window >= step_bounds[1]:
                     exclusions.append([float(sec[a]), level, "Boat Out 진입·이후 분석창"])
+                    continue
+                occurrence = starts.searchsorted(begin, side="right") - 1
+                if occurrence < 0 or begin + cfg.window >= stops[occurrence]:
+                    exclusions.append([float(sec[a]), level, f"Step {step} 밖 또는 Step 경계 통과"])
                     continue
                 win, error = evaluate_window(sec, tc, mv, power, neighbors, a, b, cfg, bad_intervals, abort_at)
                 if win and cfg.neighbor_width and win["neighbor_mv"] is None:
@@ -171,8 +193,19 @@ def extract_zone(base, cfg, sec, tc, mv, power, neighbors, bad_intervals, abort_
                 )
                 observed = bool(a and np.isfinite(mv[a - 1]) and sec[a] - sec[a - 1] <= cfg.max_gap)
                 groups[level, lo, hi, initial, neighbor, observed].append(win)
+        if longest_hold is None:
+            values = mv[in_step & np.isfinite(mv)]
+            reason = (
+                f"Step {step} 실측 MV {values.min():g}~{values.max():g}% · 설정 MV 범위 미진입"
+                if len(values)
+                else f"Step {step} MV 유효 측정값 없음"
+            )
     if not groups:
         reasons = list(dict.fromkeys(e[2] for e in exclusions))
+        if not reason and longest_hold is not None and longest_hold < cfg.delay + cfg.window:
+            reasons.insert(
+                0, f"Step {step}과 겹친 MV 대역 최장 유지 {longest_hold:g}초 / 필요 {cfg.delay + cfg.window:g}초"
+            )
         return [
             Response(
                 **{**base, "quality": reason or " · ".join(reasons) or "비교 가능한 MV 범위 진입 없음"},

@@ -5,6 +5,7 @@ from collections import Counter, defaultdict
 from html import escape
 
 from PySide6.QtCore import Qt, Signal
+from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QFrame,
@@ -14,11 +15,26 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-from qfluentwidgets import BodyLabel, CaptionLabel, CardWidget, ScrollArea, StrongBodyLabel
+from qfluentwidgets import BodyLabel, CaptionLabel, CardWidget, ScrollArea, StrongBodyLabel, isDarkTheme
 from qfluentwidgets import PushButton as QPushButton
 from qfluentwidgets import TableWidget as QTableWidget
 
 from heater_baseline import HOLD, NORMAL, SUSPECT
+
+STATE_COLORS = {
+    HOLD: ("#865600", "#ffd580"),
+    SUSPECT: ("#a4262c", "#ff9a9e"),
+    NORMAL: ("#14663c", "#85dfad"),
+    "이상 의심 없음": ("#175e91", "#8fcbff"),
+}
+
+
+def state_color(state):
+    return STATE_COLORS[state][int(isDarkTheme())]
+
+
+def status_counts(counts, states):
+    return " · ".join(f'<span style="color:{state_color(s)}">{s} {counts[s]}개</span>' for s in states)
 
 
 def numbered_name(text):
@@ -61,14 +77,19 @@ class TubeStatusCards(ScrollArea):
             status = BodyLabel(card)
             status.setWordWrap(True)
             if suspects:
-                links = [f'<a href="{i}">{escape(a.row.zone)}</a>' for i, a in enumerate(suspects)]
+                links = [
+                    f'<a style="color:{state_color(SUSPECT)}" href="{i}">{escape(a.row.zone)}</a>'
+                    for i, a in enumerate(suspects)
+                ]
                 status.setText("이상 의심 · " + ", ".join(links))
                 status.setTextInteractionFlags(Qt.TextBrowserInteraction)
                 status.linkActivated.connect(lambda link, rows=suspects: self.zoneActivated.emit(rows[int(link)]))
             else:
                 status.setText("전체 판정 보류" if counts[HOLD] == len(zones) else "이상 의심 없음")
+            state = SUSPECT if suspects else HOLD if counts[HOLD] == len(zones) else "이상 의심 없음"
+            status.setTextColor(*(QColor(c) for c in STATE_COLORS[state]))
             layout.addWidget(status)
-            layout.addWidget(CaptionLabel(f"정상 {counts[NORMAL]}개 · 판정 보류 {counts[HOLD]}개", card))
+            layout.addWidget(CaptionLabel(status_counts(counts, (NORMAL, HOLD)), card))
             grid.addWidget(card, index // 3, index % 3)
         self.setWidget(content)
         self.setFixedHeight(min(220, grid.sizeHint().height() + 4))

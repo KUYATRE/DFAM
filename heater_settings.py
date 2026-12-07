@@ -51,6 +51,7 @@ def save_settings(root, cfg):
 
 
 FIELDS = (
+    ("analysis_step", "기본 분석 Recipe Step 번호", 0, 2147483647),
     ("tolerance", "MV 허용 편차 (%p)", 0.01, 25),
     ("delay", "범위 진입 후 지연 (초)", 0, 3600),
     ("window", "분석창 길이 (초)", 1, 3600),
@@ -74,7 +75,7 @@ FIELDS = (
     ("ref_low", "참고 Profile PV 시작 (°C)", -273, 2999),
     ("ref_high", "참고 Profile PV 목표 (°C)", -272, 3000),
 )
-ROLES = ("spike", "mv", "pv", "sv", "power", "unit")
+ROLES = ("spike", "mv", "pv", "sv", "power", "unit", "analysis_step")
 
 
 def dialog_actions(dialog):
@@ -113,7 +114,11 @@ class SettingsDialog(QDialog):
         self.boxes = {}
         for key, title, low, high in FIELDS:
             value = getattr(cfg, key)
-            box = QSpinBox() if key in ("consecutive", "min_samples", "min_points") else QDoubleSpinBox()
+            box = (
+                QSpinBox()
+                if key in ("analysis_step", "consecutive", "min_samples", "min_points")
+                else QDoubleSpinBox()
+            )
             box.setRange(low, high)
             box.setValue(value)
             (
@@ -137,8 +142,8 @@ class SettingsDialog(QDialog):
             self.boxes[key] = box
         self.maps = self.table_tab(
             tabs,
-            "Zone 태그",
-            "Tube에는 현황의 위치명, Zone에는 표시 이름을 입력하세요. 빈 태그는 자동 매핑을 사용합니다.",
+            "Zone 태그·Step",
+            "Tube와 Zone은 현황의 위치명을 입력하세요. 분석 Step을 비우면 기본 Step을, 태그를 비우면 자동 매핑을 사용합니다.",
             [
                 "Tube",
                 "Zone",
@@ -148,6 +153,7 @@ class SettingsDialog(QDialog):
                 "참고 SV",
                 "Zone 실측 전력",
                 "전력 단위 W/kW",
+                "분석 Step (개별)",
             ],
         )
         for t, zones in cfg.mappings.items():
@@ -247,6 +253,11 @@ class SettingsDialog(QDialog):
                     raise ValueError("매핑할 Tube와 Zone을 입력하세요.")
                 if spec.get("power") and spec.get("unit") not in ("W", "kW"):
                     raise ValueError("실측 전력 단위를 W 또는 kW로 입력하세요.")
+                if "analysis_step" in spec:
+                    value = spec["analysis_step"]
+                    if not value.isdecimal() or int(value) > 2147483647:
+                        raise ValueError("Zone 분석 Step 번호는 0 이상의 정수로 입력하세요.")
+                    spec["analysis_step"] = int(value)
                 zones = cfg.mappings.setdefault(tube, {})
                 if zone.upper() in zones:
                     raise ValueError("같은 Tube와 Zone의 설정은 한 행에 입력하세요.")

@@ -11,7 +11,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 import numpy as np
 import pandas as pd
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QDialog, QLabel, QWidget
+from PySide6.QtWidgets import QApplication, QDialog, QLabel, QTableWidgetItem, QWidget
 from qfluentwidgets import BodyLabel, CardWidget, PushButton, TableWidget, Theme, setTheme
 
 from heater_baseline import (
@@ -29,7 +29,8 @@ from heater_charts import reference_duration
 from heater_life import Settings, extract_file, load_trace, scan, tags_for
 from heater_life_dialog import HeaterLifeDialog
 from heater_log_review import low_response_windows, window_evidence
-from heater_settings import SettingsDialog
+from heater_settings import SettingsDialog, load_settings, save_settings
+from heater_widgets import STATE_COLORS
 from step_statistics import StepStatisticsDialog
 
 
@@ -41,7 +42,7 @@ def trace(day=0, rate=18, mv=80, initial=704, repeats=1, with_cap=False):
             "Time": pd.Timestamp("2025-01-01") + pd.Timedelta(days=day) + pd.to_timedelta(sec, unit="s"),
             "Tube ID": "T1",
             "Recipe Name": "A",
-            "Step No": np.where(sec == 0, 10, np.where(sec == 1, 20, 1)),
+            "Step No": np.where(sec == 0, 10, np.where(sec == 1, 20, 9)),
             "Step Name": np.where(sec == 0, "Boat In", np.where(sec == 1, "Load", "Ramp")),
             "ZONE1(Spike)": initial + (phases - 11) * rate / 60,
             "ZONE1(MV)": np.where(phases >= 1, mv, 30),
@@ -155,13 +156,13 @@ class Diagnostics(unittest.TestCase):
 
     def test_window_step_evidence_includes_transitions_and_missing_tags(self):
         day = trace()
-        day.loc[20:39, ["Step No", "Step Name"]] = [2, "Hold"]
+        day.loc[20:39, "Step Name"] = "Hold"
         day.loc[42:, ["Step No", "Step Name"]] = [3, "Outside"]
         row = self.rows(day)[0]
         window = row.windows[0]
         raw = load_trace(self.root / "run.csv", {})
         label = reference_duration(raw, row, window, self.cfg)
-        self.assertIn("분석창 Step 1 Ramp → 2 Hold → 1 Ramp", label)
+        self.assertIn("분석창 Step 9 Ramp → 9 Hold → 9 Ramp", label)
         self.assertNotIn("Outside", label)
         day.drop(columns=["Step No", "Step Name"]).to_csv(self.root / "run.csv", index=False)
         raw = load_trace(self.root / "run.csv", {})
@@ -176,7 +177,7 @@ class Diagnostics(unittest.TestCase):
         day.loc[175:, ["Step No", "Step Name"]] = [9, "End"]
         # Name arrives one sample late. The first sample of step 8 is already Boat Out.
         day.loc[137, "Step Name"] = ""
-        row = self.rows(day)[0]
+        row = self.rows(day, cfg=replace(self.cfg, analysis_step=6))[0]
         self.assertEqual([(w["begin"], w["end"]) for w in row.windows], [(59, 89)])
         self.assertIn("이전 분석창", row.exclusions[0][2])
         # [107,137] touches Boat Out, and two more windows start after the cutoff.
@@ -188,7 +189,27 @@ class Diagnostics(unittest.TestCase):
         named = day.drop(columns=["Step No"]).copy()
         named.loc[59:136, "Step Name"] = "Ramp"
         named.loc[137, "Step Name"] = "Boat Out"
-        self.assertEqual([w["begin"] for w in self.rows(named)[0].windows], [59])
+        self.assertIn("Step 번호 태그 누락", self.rows(named)[0].quality)
+
+    def test_selected_step_is_contiguous_per_zone_and_separates_baselines(self):
+        day = trace(repeats=3)
+        day["ZONE2(Spike)"] = day["ZONE1(Spike)"]
+        day["ZONE2(MV)"] = day["ZONE1(MV)"]
+        day.loc[41:88, "Step No"] = 12  # First window ends exactly on the transition.
+        day.loc[92:, "Step No"] = 12
+        cfg = replace(self.cfg, mappings={"T1": {"ZONE2": {"analysis_step": 12}}})
+        one, two = self.rows(day, cfg=cfg)
+        self.assertEqual((one.analysis_step, two.analysis_step), (9, 12))
+        self.assertFalse(one.windows)
+        self.assertIn("Step 9 밖", one.quality)
+        self.assertEqual([w["begin"] for w in two.windows], [107])
+        alternate = self.rows(day, cfg=replace(cfg, analysis_step=12))
+        self.assertNotEqual(one.group(), alternate[0].group())
+        self.assertEqual(two.group(), alternate[1].group())
+        self.assertIn("Step 22 기록 없음", self.rows(day, cfg=replace(cfg, analysis_step=22))[0].quality)
+        interrupted = trace()
+        interrupted.loc[27, "Step No"] = np.nan
+        self.assertFalse(self.rows(interrupted)[0].windows)
 
     def test_mv_break_gap_and_sensor_failures(self):
         cases = []
@@ -340,6 +361,10 @@ class Diagnostics(unittest.TestCase):
             self.assertEqual(scan(self.root, replace(self.cfg, alpha=0.5), self.db)[0], results)
         changed = scan(self.root, replace(self.cfg, window=20), self.db)[0]
         self.assertEqual(changed[0].windows[0]["end"], 31)
+        other_step = scan(self.root, replace(self.cfg, analysis_step=12), self.db)[0]
+        self.assertIn("Step 12 기록 없음", other_step[0].quality)
+        with patch("heater_life.read_csv", side_effect=AssertionError("reread")):
+            self.assertEqual(scan(self.root, self.cfg, self.db)[0], results)
         self.rows(trace(rate=10))
         self.assertAlmostEqual(scan(self.root, self.cfg, self.db)[0][0].rate, 10)
         (self.root / "run.csv").unlink()
@@ -350,6 +375,25 @@ class UiTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication([])
+
+    def test_step_settings_migrate_and_round_trip_global_and_zone(self):
+        with patch("heater_settings.QSettings") as prefs:
+            saved = prefs.return_value
+            saved.value.return_value = '{"consecutive":5,"sigma":5.0}'
+            cfg = load_settings("test")
+            self.assertEqual((cfg.analysis_step, cfg.consecutive), (9, 5))
+            dlg = SettingsDialog(cfg, "T1", "ZONE1")
+            dlg.boxes["analysis_step"].setValue(12)
+            col = dlg.maps.columnCount() - 1
+            dlg.maps.setItem(0, col, QTableWidgetItem("9"))
+            dlg.accept()
+            save_settings("test", dlg.result_cfg)
+            saved.value.return_value = saved.setValue.call_args.args[1]
+            back = load_settings("test")
+            self.assertEqual(
+                (back.analysis_step, back.mappings["T1"]["ZONE1"]["analysis_step"], back.consecutive), (12, 9, 5)
+            )
+            dlg.deleteLater()
 
     def test_low_response_opens_selected_window_and_rejects_changed_source(self):
         with TemporaryDirectory() as tmp:
@@ -426,6 +470,13 @@ class UiTests(unittest.TestCase):
             self.assertEqual(len(cards()), 2)
             self.assertNotIn("ZONE10", cards()[0].findChild(BodyLabel).text())
             self.assertEqual(cards()[1].findChild(BodyLabel).text(), "전체 판정 보류")
+            for theme, index in ((Theme.DARK, 1), (Theme.LIGHT, 0)):
+                setTheme(theme, save=False)
+                self.app.processEvents()
+                self.assertIn(STATE_COLORS[HOLD][index], dlg.summary.text())
+                for i, a in enumerate(dlg.locations):
+                    self.assertEqual(dlg.over.item(i, 4).foreground().color().name(), STATE_COLORS[a.state][index])
+                self.assertEqual(cards()[1].findChild(BodyLabel).darkColor.name(), STATE_COLORS[HOLD][1])
             dlg.loaded([], [], "")
             self.assertTrue(dlg.tube_cards.isHidden())
             self.assertFalse(cards())

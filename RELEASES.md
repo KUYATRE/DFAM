@@ -55,6 +55,11 @@ git worktree add --detach ../DFAM-v2.17 v2.17
 
 ## 변경 이력
 
+### v3.25.0 — 2026-12-07
+
+- Heater Life는 기본으로 Recipe Step 9 안에 온전히 들어오는 Spike TC 분석창을 사용한다. 진단 설정에서 공통 Step과 Tube·Zone별 개별 Step을 지정할 수 있다. 분석 이력과 기준선을 적용 Step별로 구분한다.
+- 대시보드 요약·Tube 카드·위치 표의 상태 문구에 Light/Dark 테마별 색을 적용했다. MV 유지시간이 부족한 경우 해당 Step과 겹치는 최장 유지시간과 필요한 시간을 표시한다.
+
 ### v3.24.0 — 2026-12-07
 
 - Heater Life 현황에서 실측 MV 70~90%, Spike TC 상승률 1°C/min 미만인 개별 분석창을 찾아 원본 로그를 확인할 수 있다.
