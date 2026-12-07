@@ -1,40 +1,53 @@
 """Run-by-run heater temperature and heating-rate trends."""
 
 from pathlib import Path
+from dataclasses import dataclass
 from threading import Event
 
 import pandas as pd
 from PySide6.QtCharts import QChart, QChartView, QLineSeries, QScatterSeries, QValueAxis
-from PySide6.QtCore import QObject, QRunnable, QSignalBlocker, QThreadPool, Qt, Signal, Slot
+from PySide6.QtCore import QObject, QRunnable, QSettings, QSignalBlocker, QStandardPaths, QThreadPool, Qt, Signal, Slot
 from PySide6.QtGui import QColor, QPainter, QPen
-from PySide6.QtWidgets import QDialog, QFileDialog, QHBoxLayout, QLabel, QMessageBox, QSplitter, QVBoxLayout
-from qfluentwidgets import DoubleSpinBox, PushButton
+from PySide6.QtWidgets import QDialog, QFileDialog, QHBoxLayout, QLabel, QMessageBox, QSplitter, QStackedWidget, QVBoxLayout, QWidget
+from qfluentwidgets import CardWidget, CheckBox, DoubleSpinBox, PrimaryPushButton, PushButton, SubtitleLabel, TitleLabel
 
 from background_work import background_resources
 from fluent_ui import FluentComboBox
-from heater_life import WINDOW, analyze_folder, forecast
+from heater_life import WINDOW, Channel, Forecast, HeaterCache, Reading, analyze_folder, forecast
 from step_statistics import StepStatisticsDialog
 
 
 class HeaterScan(QObject):
     progress = Signal(str)
-    finished = Signal(object, object, str)
+    finished = Signal(object, object, object, str)
+    cache = None
+    overview_snapshot = None
 
     def __init__(self, root, tolerance):
         super().__init__()
         self.root, self.tolerance = root, tolerance
+        if HeaterScan.cache is None:
+            directory = Path(QStandardPaths.writableLocation(QStandardPaths.GenericCacheLocation))
+            HeaterScan.cache = HeaterCache(directory / "DFAM" / "HeaterLife" / "steps.sqlite3")
         self.cancelled = Event()
 
     def run(self):
         try:
             with background_resources():
                 histories, issues = analyze_folder(self.root, self.tolerance, self.cancelled.is_set,
-                                                   self.progress.emit)
+                                                   self.progress.emit, cache=self.cache)
             error = ""
+            snapshot = HeaterScan.overview_snapshot
+            if snapshot is not None and snapshot[0] is histories:
+                locations = snapshot[1]
+            else:
+                locations = location_overview(histories)
+                if not self.cancelled.is_set():
+                    HeaterScan.overview_snapshot = histories, locations
         except Exception as exc:
-            histories, issues, error = {}, [], str(exc)
+            histories, issues, locations, error = {}, [], [], str(exc)
         if not self.cancelled.is_set():
-            self.finished.emit(histories, issues, error)
+            self.finished.emit(histories, issues, locations, error)
 
 
 def trend_chart(history, estimate, metric, tolerance):
@@ -121,12 +134,46 @@ def trend_chart(history, estimate, metric, tolerance):
     return chart
 
 
+@dataclass(frozen=True)
+class LocationFinding:
+    channel: Channel
+    last: Reading
+    estimate: Forecast
+
+    @property
+    def priority(self):
+        return (self.estimate.suspect, self.estimate.status == "반복 미도달 · 수명 종료 의심",
+                self.last.reach_minutes is None, self.estimate.count, self.channel)
+
+
+def location_overview(histories):
+    """One physical zone, using the strongest evidence from its most recent eligible run."""
+    latest = {}
+    for channel, history in histories.items():
+        location = channel.tube, channel.zone
+        start = history[-1].start
+        latest[location] = max(start, latest.get(location, start))
+    findings = {}
+    for channel, history in histories.items():
+        location = channel.tube, channel.zone
+        last = history[-1]
+        if last.start != latest[location]:
+            continue
+        candidate = LocationFinding(channel, last, forecast(history))
+        if location not in findings or candidate.priority > findings[location].priority:
+            findings[location] = candidate
+    return sorted(findings.values(), key=lambda f: (not f.estimate.suspect, f.channel.tube, f.channel.zone))
+
+
 class HeaterLifeDialog(QDialog):
     def __init__(self, root, parent=None):
         super().__init__(parent)
         self.root = Path(root)
         self.worker = None
         self.histories, self.issues = {}, []
+        self.locations = []
+        self.location_channels = []
+        self.settings = QSettings("DFAM", "LogPlotter")
         self.setWindowTitle("Heater Life · Heater 수명 추이")
         self.resize(1080, 740)
         layout = QVBoxLayout(self)
@@ -140,13 +187,51 @@ class HeaterLifeDialog(QDialog):
         source.addWidget(QLabel("도달 허용오차"))
         self.tolerance = DoubleSpinBox()
         self.tolerance.setRange(0, 50)
-        self.tolerance.setValue(2.0)
+        self.tolerance.setValue(self.settings.value("heater/tolerance", 2.0, type=float))
         self.tolerance.setSuffix(" °C")
         source.addWidget(self.tolerance)
-        self.reload = PushButton("분석")
+        self.reload = PushButton("결과 갱신")
         self.reload.clicked.connect(self.load)
         source.addWidget(self.reload)
         layout.addLayout(source)
+        self.pages = QStackedWidget()
+        layout.addWidget(self.pages, 1)
+        dashboard = QWidget()
+        self.pages.addWidget(dashboard)
+        overview = QVBoxLayout(dashboard)
+        overview.addWidget(SubtitleLabel("Heater 성능 현황"))
+        cards = QHBoxLayout()
+        self.counts = []
+        for title in ("성능 저하 의심 Heater", "분석된 Heater 위치"):
+            card = CardWidget()
+            card_layout = QVBoxLayout(card)
+            card_layout.addWidget(QLabel(title))
+            value = TitleLabel("—")
+            card_layout.addWidget(value)
+            self.counts.append(value)
+            cards.addWidget(card)
+        overview.addLayout(cards)
+        toolbar = QHBoxLayout()
+        toolbar.addWidget(QLabel("위치별 최근 승온 Run"))
+        toolbar.addStretch()
+        self.suspects_only = CheckBox("의심 위치만")
+        self.suspects_only.toggled.connect(self.show_locations)
+        toolbar.addWidget(self.suspects_only)
+        self.detail_button = PrimaryPushButton("상세보기")
+        self.detail_button.clicked.connect(self.open_location)
+        toolbar.addWidget(self.detail_button)
+        overview.addLayout(toolbar)
+        self.location_table = StepStatisticsDialog._table()
+        self.location_table.doubleClicked.connect(self.open_location)
+        self.location_table.itemSelectionChanged.connect(
+            lambda: self.detail_button.setEnabled(self.location_table.currentRow() >= 0))
+        overview.addWidget(self.location_table, 1)
+        details = QWidget()
+        self.pages.addWidget(details)
+        detail_layout = QVBoxLayout(details)
+        back = PushButton("‹  위치 현황")
+        back.clicked.connect(lambda: self.pages.setCurrentIndex(0))
+        detail_layout.addWidget(back, alignment=Qt.AlignLeft)
         selectors = QHBoxLayout()
         self.group, self.channel, self.metric_picker = FluentComboBox(), FluentComboBox(), FluentComboBox()
         self.group.currentIndexChanged.connect(self.select_group)
@@ -156,11 +241,11 @@ class HeaterLifeDialog(QDialog):
         for name, box in (("Tube · 레시피", self.group), ("가열 구간 · TC", self.channel), ("그래프", self.metric_picker)):
             selectors.addWidget(QLabel(name))
             selectors.addWidget(box, 1)
-        layout.addLayout(selectors)
+        detail_layout.addLayout(selectors)
         self.summary = QLabel()
         self.summary.setWordWrap(True)
         self.summary.setStyleSheet("font-weight:600;")
-        layout.addWidget(self.summary)
+        detail_layout.addWidget(self.summary)
         self.chart_view = QChartView()
         self.chart_view.setRenderHint(QPainter.Antialiasing)
         self.table = StepStatisticsDialog._table()
@@ -168,12 +253,12 @@ class HeaterLifeDialog(QDialog):
         splitter.addWidget(self.chart_view)
         splitter.addWidget(self.table)
         splitter.setSizes([390, 190])
-        layout.addWidget(splitter, 1)
+        detail_layout.addWidget(splitter, 1)
         guide = QLabel("실측 속도는 시작 온도에서 목표 허용범위에 3샘플 연속 도달하기까지의 평균입니다. "
                        "미도달 시에는 구간 내 지속된 최고 상승폭을 사용합니다. 필요 속도는 목표까지의 온도차를 "
                        "가열 가능 시간으로 나눈 값입니다. 잔여 Run은 최근 운전 조건이 유지될 때의 추정치입니다.")
         guide.setWordWrap(True)
-        layout.addWidget(guide)
+        detail_layout.addWidget(guide)
         bottom = QHBoxLayout()
         self.status = QLabel()
         self.status.setWordWrap(True)
@@ -195,6 +280,12 @@ class HeaterLifeDialog(QDialog):
         if self.worker:
             return
         self.used_tolerance = self.tolerance.value()
+        self.settings.setValue("heater/tolerance", self.used_tolerance)
+        self.pages.setCurrentIndex(0)
+        self.locations = []
+        self.show_locations()
+        for label in self.counts:
+            label.setText("—")
         self.worker = HeaterScan(self.root, self.used_tolerance)
         self.worker.progress.connect(self.status.setText, Qt.QueuedConnection)
         self.worker.finished.connect(self.loaded, Qt.QueuedConnection)
@@ -202,13 +293,13 @@ class HeaterLifeDialog(QDialog):
             widget.setEnabled(False)
         self.histories = {}
         self.group.clear()
-        self.select_group()
+        self.channel.clear()
         self.issue_button.hide()
         self.status.setText("RecipeProcLog 확인 중…")
         QThreadPool.globalInstance().start(QRunnable.create(self.worker.run))
 
-    @Slot(object, object, str)
-    def loaded(self, histories, issues, error):
+    @Slot(object, object, object, str)
+    def loaded(self, histories, issues, locations, error):
         self.worker = None
         self.histories, self.issues = histories, issues
         for widget in (self.folder, self.reload, self.tolerance):
@@ -216,19 +307,47 @@ class HeaterLifeDialog(QDialog):
         with QSignalBlocker(self.group):
             for tube, recipe in sorted({(k.tube, k.recipe) for k in histories}):
                 self.group.addItem(f"{tube} · {recipe}", (tube, recipe))
-        self.select_group()
+        self.locations = locations
+        if not error:
+            self.counts[0].setText(str(sum(f.estimate.suspect for f in locations)))
+            self.counts[1].setText(str(len(locations)))
+        self.show_locations()
         self.issue_button.setVisible(bool(issues))
         self.issue_button.setText(f"로그 확인 ({len(issues)})")
         self.status.setText(error or (f"도달 허용오차 {self.used_tolerance:g} °C · {len(histories)}개 분석 계열"
-                            if histories else "완료된 Run에서 비교 가능한 승온 데이터가 없습니다."))
+                            if histories else "지속적으로 승온한 Step의 데이터가 없습니다."))
 
-    def select_group(self):
+    def show_locations(self):
+        locations = [f for f in self.locations if not self.suspects_only.isChecked() or f.estimate.suspect]
+        self.location_channels = [f.channel for f in locations]
+        rows = [(f.channel.tube, f.channel.zone, f.estimate.status, f.channel.recipe, f.channel.step,
+                 f.channel.tc, f.estimate.count, f.last.start) for f in locations]
+        StepStatisticsDialog._fill(self.location_table, pd.DataFrame(rows, columns=[
+            "장비 / Tube", "Heater 위치", "상태", "레시피", "Step", "근거 TC", "비교 Run", "최근 승온 Run"]))
+        if locations:
+            self.location_table.selectRow(0)
+        self.detail_button.setEnabled(bool(locations))
+
+    def open_location(self):
+        row = self.location_table.currentRow()
+        if not 0 <= row < len(self.location_channels):
+            return
+        channel = self.location_channels[row]
+        with QSignalBlocker(self.group), QSignalBlocker(self.metric_picker):
+            self.group.setCurrentIndex(self.group.findData((channel.tube, channel.recipe)))
+            self.metric_picker.setCurrentIndex(0)
+        self.select_group(channel)
+        self.pages.setCurrentIndex(1)
+
+    def select_group(self, selected=None):
         group = self.group.currentData()
         with QSignalBlocker(self.channel):
             self.channel.clear()
             for k in sorted(self.histories):
                 if (k.tube, k.recipe) == group:
                     self.channel.addItem(f"{k.step} ({k.occurrence}) · SP {k.program} · {k.zone} {k.tc}", k)
+            if isinstance(selected, Channel):
+                self.channel.setCurrentIndex(self.channel.findData(selected))
         self.refresh_chart()
 
     def refresh_chart(self):

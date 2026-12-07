@@ -9,11 +9,12 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import numpy as np
 import pandas as pd
+from PySide6.QtCore import QSettings
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
-from heater_life import analyze_folder, forecast
-from heater_life_dialog import HeaterLifeDialog, trend_chart
+from heater_life import HeaterCache, _read_run, analyze_folder, forecast
+from heater_life_dialog import HeaterLifeDialog, HeaterScan, trend_chart
 
 
 def run_rows(start, reach, ramp=False, recipe="R"):
@@ -33,6 +34,9 @@ class HeaterTests(unittest.TestCase):
         tmp = TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
+        self.enterContext(patch("heater_life_dialog.QSettings",
+                                return_value=QSettings(str(self.root / "settings.ini"), QSettings.IniFormat)))
+        self.enterContext(patch.object(HeaterScan, "cache", HeaterCache(self.root / "ui-cache.db")))
         self.start = pd.Timestamp("2026-11-24 07:59:29")
 
     def save(self, rows):
@@ -168,6 +172,11 @@ class HeaterTests(unittest.TestCase):
         while dialog.worker is not None and monotonic() < end:
             QTest.qWait(10)
         self.assertIsNone(dialog.worker)
+        self.assertEqual(dialog.pages.currentIndex(), 0)
+        self.assertEqual([label.text() for label in dialog.counts], ["0", "1"])
+        dialog.detail_button.click()
+        self.assertEqual(dialog.pages.currentIndex(), 1)
+        self.assertEqual(dialog.channel.currentData(), dialog.location_channels[0])
         self.assertEqual(dialog.channel.count(), 2)
         chart = dialog.chart_view.chart()
         self.assertIn("목표 미도달", [s.name() for s in chart.series()])
@@ -177,3 +186,71 @@ class HeaterTests(unittest.TestCase):
         self.assertEqual([s.name() for s in dialog.chart_view.chart().series()],
                          ["설정 온도", "최고 실측 (3샘플 유지)", "도달 기준"])
         app.processEvents()
+
+    def test_only_continuously_warming_tc_in_each_step_contributes(self):
+        rows = []
+        for step, name in enumerate(("warm", "vent", "warm", "hold", "noise"), 1):
+            for i in range(24):
+                values = {"warm": 60 + (i // 6) * 0.01, "vent": 60 - i / 10,
+                          "hold": 61 if i > 11 else 60, "noise": 60 + i % 2}
+                rows.append({"Time": self.start + pd.Timedelta(seconds=len(rows)), "Step No": step,
+                             "Step Name": name, "ZONE1(SP)": 100, "ZONE1(Spike)": values[name],
+                             "ZONE1(Profile)": 60})
+        pd.DataFrame(rows).to_csv(self.root / "TUBE01_R_1_20261124_080300.csv", index=False)
+        data, issues = analyze_folder(self.root)
+        self.assertFalse(issues)
+        self.assertEqual({(k.step, k.tc) for k in data}, {("1 warm", "Spike"), ("3 warm", "Spike")})
+        self.assertTrue(all(v[0].minutes == 23 / 60 for v in data.values()))
+
+    def test_cache_reuses_files_across_reopen_edit_add_delete_and_tolerance(self):
+        self.save(run_rows(self.start, 40))
+        db = self.root / "heater.sqlite3"
+        cache = HeaterCache(db)
+        with patch("heater_life._read_run", wraps=_read_run) as read:
+            first = analyze_folder(self.root, cache=cache)
+            self.assertEqual(read.call_count, 1)
+            self.assertIs(analyze_folder(self.root, cache=cache), first)
+            cache = HeaterCache(db)
+            self.assertEqual(analyze_folder(self.root, cache=cache), first)
+            self.assertEqual(read.call_count, 1)
+            original = next(self.root.glob("*.csv"))
+            added = self.root / "TUBE01_R_2_20261124_090000.csv"
+            pd.DataFrame(run_rows(self.start + pd.Timedelta(hours=1), 50)).to_csv(added, index=False)
+            analyze_folder(self.root, cache=cache)
+            self.assertEqual(read.call_count, 2)
+            pd.DataFrame(run_rows(self.start, 80)).to_csv(original, index=False)
+            analyze_folder(self.root, cache=cache)
+            self.assertEqual(read.call_count, 3)
+            added.unlink()
+            data, _ = analyze_folder(self.root, cache=cache)
+            self.assertTrue(all(len(v) == 1 for v in data.values()))
+            self.assertEqual(read.call_count, 3)
+            analyze_folder(self.root, tolerance=0, cache=cache)
+            self.assertEqual(read.call_count, 4)
+
+    def test_deduplicated_suspect_location_drills_into_its_evidence_and_reopens(self):
+        app = QApplication.instance() or QApplication([])
+        rows = []
+        for i, seconds in enumerate((30, 34, 40, 48)):
+            for record in run_rows(self.start + pd.Timedelta(minutes=3 * i), seconds):
+                record[" ZONE1(Profile)"] = record["ZONE1(Spike)"]
+                rows.append(record)
+        self.save(rows)
+        with patch("heater_life._read_run", wraps=_read_run) as read:
+            for _ in range(2):
+                dialog = HeaterLifeDialog(self.root)
+                self.addCleanup(dialog.close)
+                deadline = monotonic() + 10
+                while dialog.worker is not None and monotonic() < deadline:
+                    QTest.qWait(10)
+                self.assertIsNone(dialog.worker)
+                self.assertEqual([label.text() for label in dialog.counts], ["1", "1"])
+                self.assertEqual(dialog.pages.currentIndex(), 0)
+                dialog.suspects_only.setChecked(True)
+                self.assertEqual(dialog.location_table.rowCount(), 1)
+                dialog.detail_button.click()
+                self.assertEqual(dialog.channel.currentData(), dialog.location_channels[0])
+                self.assertTrue(dialog.summary.text().startswith("승온 속도 저하"))
+                dialog.close()
+                app.processEvents()
+            self.assertEqual(read.call_count, 4)

@@ -1,15 +1,19 @@
 """Compare heating performance across individual RecipeProcLog run files."""
 
 from collections import Counter, defaultdict
-from dataclasses import dataclass, replace
+from contextlib import contextmanager, nullcontext
+from dataclasses import astuple, dataclass, replace
+import json
 from math import ceil
 from pathlib import Path
 import re
+import sqlite3
 
 import numpy as np
 import pandas as pd
 
 from latest_tube_logs import parse_log_filename, recipe_log_directories
+from gas_usage_cache import source_stamp
 
 
 CHANNEL = re.compile(r"([^()]+)\((sp|spike|profile)\)")
@@ -52,6 +56,10 @@ class Forecast:
     slope: float | None = None
     remaining: int | None = None
 
+    @property
+    def suspect(self):
+        return self.status in {"승온 속도 저하", "반복 미도달 · 수명 종료 의심"}
+
 
 def forecast(history):
     """Compare consecutive runs under similar demand and extrapolate to today's required rate."""
@@ -90,6 +98,23 @@ def forecast(history):
     return Forecast("승온 속도 저하", n, float(slope), remaining)
 
 
+def _sustained_rise(times, tc):
+    """Check progress across elapsed time, independent of an absolute °C/min cutoff."""
+    if len(tc) < 4:
+        return False
+    edges = np.searchsorted(times, np.linspace(times[0], times[-1], 5)[1:-1])
+    if np.any(np.diff(np.r_[0, edges, len(tc)]) == 0):
+        return False
+    levels = np.array([np.median(part) for part in np.split(tc, edges)])
+    changes = np.diff(levels)
+    gain = levels[-1] - levels[0]
+    diffs = np.diff(tc)
+    noise = np.median(np.abs(diffs - np.median(diffs)))
+    smooth = np.median(np.lib.stride_tricks.sliding_window_view(tc, 3), axis=1)
+    return (gain > 2 * noise and np.count_nonzero(changes > 0) >= 2
+            and changes.min() >= -noise and np.diff(smooth).max() < gain)
+
+
 def _reading(times, sp, tc, tolerance, run, start):
     """Measure until the first sustained attainment, or over the entire available window."""
     distinct = np.r_[np.diff(times) > 0, True]
@@ -112,6 +137,9 @@ def _reading(times, sp, tc, tolerance, run, start):
     # Three consecutive observations suppress isolated TC spikes.
     sustained = np.minimum.reduce([tc[:-2], tc[1:-1], tc[2:]])
     hit = np.flatnonzero((sp[:-2] == target) & (sustained >= threshold))
+    stop = hit[0] + 3 if len(hit) else len(tc)
+    if not _sustained_rise(times[:stop], tc[:stop]):
+        return None
     reached = float(elapsed[hit[0]]) if len(hit) else None
     if reached == 0:
         return None
@@ -125,8 +153,8 @@ def _reading(times, sp, tc, tolerance, run, start):
 
 def _measure_run(frame, tube, recipe, tolerance):
     names = frame["stepname"]
-    # Handling steps can cool the TC on purpose. Preserve subsequent heating and soak time.
-    active = ~names.isin(END_STEPS | {"process start", "boat in"})
+    steps = frame["stepno"].astype("string").fillna("").str.strip().str.replace(r"^(\d+)\.0+$", r"\1", regex=True)
+    step_change = (names.ne(names.shift()) | steps.ne(steps.shift())).to_numpy(dtype=bool, na_value=True)[1:]
     times = (frame["time"] - frame["time"].iloc[0]).dt.total_seconds().to_numpy()
     start = frame["time"].iloc[0]
     for col in frame:
@@ -141,13 +169,14 @@ def _measure_run(frame, tube, recipe, tolerance):
         sp = frame[col].to_numpy(dtype=float)
         # A lower setpoint ends the previous heating program. A rise, including a
         # staircase ramp followed by a hold, belongs to the same target window.
-        splits = np.flatnonzero((np.diff(sp) < 0) | (np.diff(active.to_numpy()) != 0)) + 1
+        splits = np.flatnonzero((np.diff(sp) < 0) | step_change) + 1
         occurrences = Counter()
         for a, b in zip([0, *splits], [*splits, len(frame)]):
-            if not active.iloc[a] or b - a < 4 or not np.isfinite(sp[a:b]).all():
-                continue
-            step = str(frame["stepno"].iloc[a]) + " " + names.iloc[a]
+            step = steps.iloc[a] + " " + names.iloc[a]
             occurrences[step] += 1
+            if (not steps.iloc[a] or names.iloc[a] in {"ready", "process start", "process end", "end recipe"}
+                    or b - a < 4 or not np.isfinite(sp[a:b]).all()):
+                continue
             program = "상승" if sp[b - 1] > sp[a] else "고정"
             for tc, sensor in sensors.items():
                 value = _reading(times[a:b], sp[a:b], frame[sensor].to_numpy(dtype=float)[a:b],
@@ -211,8 +240,64 @@ class RunFile:
     readings: list
 
 
-def analyze_folder(root, tolerance=2.0, cancelled=lambda: False, progress=lambda message: None):
-    root = Path(root)
+class HeaterCache:
+    """One completed snapshot in memory and versioned, file-level summaries on disk."""
+
+    def __init__(self, path):
+        self.path = Path(path)
+        self.snapshot = None
+
+    @contextmanager
+    def connection(self):
+        db = None
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            db = sqlite3.connect(self.path, timeout=1, isolation_level=None)
+            db.execute("""CREATE TABLE IF NOT EXISTS step_runs_v1 (
+                root TEXT, tolerance REAL, path TEXT, stamp TEXT, payload TEXT,
+                PRIMARY KEY(root, tolerance, path))""")
+        except (OSError, sqlite3.Error):
+            if db is not None:
+                db.close()
+            db = None
+        try:
+            yield db
+        finally:
+            if db is not None:
+                db.close()
+
+
+def _cached_run(db, key, stamp, path):
+    if db is None or stamp is None:
+        return None
+    try:
+        row = db.execute("SELECT payload FROM step_runs_v1 WHERE root=? AND tolerance=? AND path=? AND stamp=?",
+                         (*key, json.dumps(stamp))).fetchone()
+        if row:
+            start, first, last, rows, error = json.loads(row[0])
+            start = pd.Timestamp(start)
+            readings = [(Channel(*c), Reading(0, start, *values)) for c, values in rows]
+            return RunFile(path, start, first, last, readings), error
+    except (sqlite3.Error, ValueError, TypeError):
+        pass
+    return None
+
+
+def _save_run(db, key, stamp, run, error):
+    if db is None or stamp is None:
+        return
+    # Run number and source are reassigned after sorting the current manifest.
+    values = [(astuple(c), (r.initial, r.target, r.peak, r.minutes, r.reach_minutes,
+                            r.rate, r.required, r.ramp_minutes, r.set_change)) for c, r in run.readings]
+    payload = json.dumps([run.start.isoformat(), run.first_step, run.last_step, values, error], ensure_ascii=False)
+    try:
+        db.execute("INSERT OR REPLACE INTO step_runs_v1 VALUES(?,?,?,?,?)", (*key, json.dumps(stamp), payload))
+    except sqlite3.Error:
+        pass
+
+
+def analyze_folder(root, tolerance=2.0, cancelled=lambda: False, progress=lambda message: None, *, cache=None):
+    root = Path(root).resolve()
     if not root.is_dir():
         raise ValueError(f"RecipeProcLog 폴더를 찾을 수 없습니다. {root}")
     files = []
@@ -228,31 +313,69 @@ def analyze_folder(root, tolerance=2.0, cancelled=lambda: False, progress=lambda
                 issues.append(f"{meta.path.relative_to(root)} · 파일명 날짜 또는 시각 오류")
                 continue
             tube = str(tube_folder or folder.relative_to(root) / meta.tube)
-            files.append((tube, meta))
+            files.append((tube, meta, source_stamp(meta.path) if cache else None))
     if not files and not cancelled() and not issues:
         raise ValueError("RecipeProcLog의 Tube_레시피_Job_YYYYMMDD_HHMM[SS].csv 파일이 없습니다.")
 
+    files.sort(key=lambda item: item[1].path)
+    signature = (root, tolerance, tuple(stamp for _, _, stamp in files), tuple(issues))
+    cacheable = cache is not None and all(stamp is not None for _, _, stamp in files)
+    snapshot = cache.snapshot if cacheable else None
+    if snapshot and snapshot[0] == signature and not cancelled():
+        return snapshot[1]
+    with cache.connection() if cache else nullcontext() as db:
+        groups, stable = _load_files(files, root, tolerance, issues, db, cancelled, progress)
+    histories = _histories(groups, issues, cancelled)
+    result = dict(histories), issues
+    if cacheable and stable and not cancelled():
+        cache.snapshot = signature, result
+    return result if not cancelled() else ({}, [])
+
+
+def _load_files(files, root, tolerance, issues, db, cancelled, progress):
     groups = defaultdict(dict)
-    for i, (tube, meta) in enumerate(files, 1):
+    stable = True
+    for i, (tube, meta, stamp) in enumerate(files, 1):
         if cancelled():
-            return {}, []
+            break
         path = meta.path.relative_to(root)
-        progress(f"RecipeProcLog {i}/{len(files)} · {meta.path.name}")
         runs = groups[tube, meta.recipe]
         identity = (meta.tube, meta.job_id, meta.dt)
         if identity in runs and runs[identity].first_step:
             issues.append(f"{path} · 중복 Run 파일 제외")
             continue
-        try:
-            frame = _read_run(meta.path)
-            names = frame["stepname"]
-            readings = list(_measure_run(frame, tube, meta.recipe, tolerance))
-            runs[identity] = RunFile(path, frame["time"].iloc[0], names.iloc[0], names.iloc[-1], readings)
-        except (OSError, ValueError) as exc:
-            issues.append(f"{path} · {exc}")
-            # A bad run still breaks the sequence used to fit consecutive runs.
-            runs[identity] = RunFile(path, pd.Timestamp(meta.dt), "", "", [])
+        key = str(root), tolerance, str(path)
+        cached = _cached_run(db, key, stamp, path)
+        if cached is not None:
+            run, error = cached
+        else:
+            progress(f"Run 분석 {i}/{len(files)} · {meta.path.name}")
+            error = ""
+            reusable = True
+            try:
+                frame = _read_run(meta.path)
+                names = frame["stepname"]
+                readings = list(_measure_run(frame, tube, meta.recipe, tolerance))
+                run = RunFile(path, frame["time"].iloc[0], names.iloc[0], names.iloc[-1], readings)
+            except (OSError, ValueError) as exc:
+                error = str(exc)
+                reusable = not isinstance(exc, OSError)
+                run = RunFile(path, pd.Timestamp(meta.dt), "", "", [])
+            if stamp is not None and source_stamp(meta.path) != stamp:
+                reusable = False
+                error = "분석 중 변경된 파일 · 다음 갱신 때 재확인"
+                run = RunFile(path, pd.Timestamp(meta.dt), "", "", [])
+            if reusable:
+                _save_run(db, key, stamp, run, error)
+            else:
+                stable = False
+        runs[identity] = run
+        if error:
+            issues.append(f"{path} · {error}")
+    return groups, stable
 
+
+def _histories(groups, issues, cancelled):
     histories = defaultdict(list)
     for runs in groups.values():
         # Some recipes end with Boat Out, others have no named boundary steps.
@@ -261,10 +384,10 @@ def analyze_folder(root, tolerance=2.0, cancelled=lambda: False, progress=lambda
         ordered = sorted(runs.values(), key=lambda r: (r.start, r.path))
         for number, run in enumerate(ordered, 1):
             if cancelled():
-                return {}, []
+                return {}
             if run.first_step in starts_with_known_ending and run.last_step not in END_STEPS:
                 issues.append(f"{run.path} · 같은 레시피의 종료 단계 이전에 끝난 Run 제외")
                 continue
             for channel, reading in run.readings:
                 histories[channel].append(replace(reading, run=number, source=run.path))
-    return dict(histories), issues
+    return histories
