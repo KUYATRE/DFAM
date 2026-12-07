@@ -11,8 +11,8 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 import numpy as np
 import pandas as pd
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QWidget
-from qfluentwidgets import BodyLabel, CardWidget, PushButton, Theme, setTheme
+from PySide6.QtWidgets import QApplication, QDialog, QLabel, QWidget
+from qfluentwidgets import BodyLabel, CardWidget, PushButton, TableWidget, Theme, setTheme
 
 from heater_baseline import (
     HOLD,
@@ -28,6 +28,7 @@ from heater_baseline import (
 from heater_charts import reference_duration
 from heater_life import Settings, extract_file, load_trace, scan, tags_for
 from heater_life_dialog import HeaterLifeDialog
+from heater_log_review import low_response_windows, window_evidence
 from heater_settings import SettingsDialog
 from step_statistics import StepStatisticsDialog
 
@@ -117,6 +118,40 @@ class Diagnostics(unittest.TestCase):
         self.assertTrue(self.rows(d)[0].eligible())
         info = reference_duration(load_trace(self.root / "run.csv", {}), rows[0], rows[0].windows[0], self.cfg)
         self.assertIn("PV 누락", info)
+
+    def test_review_uses_original_records_and_checks_boat_boundaries(self):
+        day = trace(rate=-2)
+        day.loc[42:, ["Step No", "Step Name"]] = [7, "Boat-Out"]
+        day.loc[42, "Step Name"] = ""
+        prefix = day.iloc[[0]].assign(Time=pd.NaT)
+        row = self.rows(pd.concat([prefix, day], ignore_index=True))[0]
+        raw = load_trace(self.root / "run.csv", {})
+        w = row.windows[0]
+        summary, headers, records = window_evidence(raw, row, w)
+        self.assertIn("Boat In 미포함 · Boat Out 미포함", summary)
+        self.assertIn("샘플 수·기울기 일치", summary)
+        self.assertIn("00:00:42", summary)
+        self.assertEqual(headers[-2:], ["ZONE1(Spike)", "ZONE1(MV)"])
+        self.assertEqual((records[0][0], records[-1][0], len(records)), (13, 43, 31))
+        wrong, _, _ = window_evidence(raw, row, {**w, "end": 42})
+        self.assertIn("Boat Out 포함", wrong)
+        self.assertIn("저장값과 불일치", wrong)
+        first, _, _ = window_evidence(raw, row, {**w, "begin": 0})
+        self.assertIn("Boat In 포함", first)
+        self.assertIn("시작 이전 포함", first)
+        self.rows(trace(rate=-2))
+        truncated, _, _ = window_evidence(load_trace(self.root / "run.csv", {}), row, w)
+        self.assertIn("Boat Out 미확인", truncated)
+
+    def test_low_response_filter_uses_each_windows_actual_mv_and_rate(self):
+        r = self.rows(trace())[0]
+        windows = [
+            {"mv_min": lo, "mv_max": hi, "rate": rate}
+            for lo, hi, rate in [(70, 90, -3), (80, 80, 0.99), (80, 80, 1.0), (69.9, 80, -1), (89, 90.1, 0)]
+        ]
+        item = Assessment(replace(r, windows=windows))
+        self.assertEqual(low_response_windows([item], self.root), [(item, 0), (item, 1)])
+        self.assertEqual(low_response_windows([item], self.root, self.root / "other.csv"), [])
 
     def test_window_step_evidence_includes_transitions_and_missing_tags(self):
         day = trace()
@@ -315,6 +350,43 @@ class UiTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication([])
+
+    def test_low_response_opens_selected_window_and_rejects_changed_source(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / "r.csv"
+            trace(rate=-2, repeats=2).to_csv(path, index=False)
+            dlg = HeaterLifeDialog(root, database=root / "diag.sqlite")
+            until = monotonic() + 15
+            while dlg.worker and monotonic() < until:
+                QTest.qWait(20)
+            calls = []
+
+            def inspect(dialog):
+                view = dialog.findChild(TableWidget)
+                calls.append(dialog.windowTitle())
+                if len(calls) == 1:
+                    self.assertEqual(view.rowCount(), 2)
+                    view.setCurrentCell(1, 0)
+                    return QDialog.Accepted
+                self.assertEqual(view.rowCount(), 31)
+                self.assertEqual(view.item(0, 2).text(), "59")
+                labels = " ".join(label.text() for label in dialog.findChildren(QLabel))
+                self.assertIn(str(path.resolve()), labels)
+                self.assertIn("원본 재계산 -2.00000", labels)
+                return QDialog.Rejected
+
+            with patch.object(QDialog, "exec", inspect):
+                dlg.review_low_response()
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(dlg.window_choice.currentIndex(), 1)
+            path.write_text("changed", encoding="utf-8")
+            with patch("heater_life_dialog.QMessageBox.information") as info:
+                dlg.review_window()
+            self.assertIn("원본 누락 또는 변경", info.call_args.args[-1])
+            self.assertFalse(dlg.log_button.isEnabled())
+            dlg.reject()
+            dlg.deleteLater()
 
     def test_tube_cards_match_scope_and_link_to_the_suspected_zone(self):
         with TemporaryDirectory() as tmp:

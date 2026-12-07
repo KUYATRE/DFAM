@@ -181,7 +181,10 @@ def load_trace(path, overrides, log_columns=None):
         missing = sec.isna()
         bad.extend(zip(sec.ffill().fillna(0)[missing], sec.bfill().fillna(sec.max())[missing]))
     order = ticks[ticks.notna() & ~ticks.duplicated(keep="last")].sort_values().index
-    return frame.loc[order].reset_index(drop=True), fields, zones, ticks.loc[order].reset_index(drop=True), bad
+    ordered_ticks = ticks.loc[order].reset_index(drop=True)
+    # Logical CSV data record, starting at 1 after the header, before timestamp cleanup.
+    ordered_ticks.attrs["source_records"] = (order + 1).to_numpy()
+    return frame.loc[order].reset_index(drop=True), fields, zones, ordered_ticks, bad
 
 
 def vector(frame, spec, role):
@@ -211,10 +214,19 @@ def adjacent_outputs(zone, outputs):
     return [outputs[n] for n in names if n in outputs]
 
 
-def boat_step_bounds(frame, fields, sec):
-    """Return the analysis start (inclusive) and first Boat Out (exclusive), in Run seconds."""
+@dataclass
+class BoatSteps:
+    markers: pd.Series | None
+    entry: int | None
+    start: int | None
+    out: int | None
+    issue: str = ""
+
+
+def boat_steps(frame, fields):
+    """Locate the source records used to establish the Boat In/Out analysis boundaries."""
     if "stepname" not in fields:
-        return None, "Step 이름 태그 누락 · Boat In/Out 확인 불가"
+        return BoatSteps(None, None, None, None, "Step 이름 태그 누락 · Boat In/Out 확인 불가")
     names = frame[fields["stepname"]].astype("string").str.strip().str.casefold().replace("", pd.NA)
     number_changes = pd.Series(False, index=frame.index)
     if "stepno" in fields:
@@ -227,16 +239,24 @@ def boat_step_bounds(frame, fields, sec):
         names = names.ffill()
     markers = names.fillna("").str.replace(r"[\s_-]+", "", regex=True)
     entries = np.flatnonzero(markers.eq("boatin"))
-    if not len(entries):
-        return None, "Boat In Step 미확인"
-    entry = entries[0]
     exits = np.flatnonzero(markers.eq("boatout"))
-    stop = int(exits[0]) if len(exits) else len(sec)
+    out = int(exits[0]) if len(exits) else None
+    if not len(entries):
+        return BoatSteps(markers, None, None, out, "Boat In Step 미확인")
+    entry = entries[0]
     changes = number_changes | markers.ne(markers.shift(fill_value=""))
-    after = np.flatnonzero(changes.iloc[entry + 1 : stop]) + entry + 1
+    after = np.flatnonzero(changes.iloc[entry + 1 : out]) + entry + 1
     if len(after) < 2:
-        return None, "Boat Out 전 Boat In 다다음 Step 미확보" if len(exits) else "Boat In 다다음 Step 미확보"
-    return (sec[after[1]], sec[stop] if len(exits) else np.inf), ""
+        why = "Boat Out 전 Boat In 다다음 Step 미확보" if out is not None else "Boat In 다다음 Step 미확보"
+        return BoatSteps(markers, entry, None, out, why)
+    return BoatSteps(markers, entry, after[1], out)
+
+
+def boat_step_bounds(frame, fields, sec):
+    steps = boat_steps(frame, fields)
+    if steps.issue:
+        return None, steps.issue
+    return (sec[steps.start], sec[steps.out] if steps.out is not None else np.inf), ""
 
 
 def extract_file(path, rel, tube, meta, cfg, stamp, aborted=False):

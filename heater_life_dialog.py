@@ -40,6 +40,7 @@ from heater_baseline import (
 )
 from heater_charts import reference_duration, trace_chart, trend_chart
 from heater_life import digest, load_trace, scan
+from heater_log_review import choose_low_response, low_response_windows, show_window_log
 from heater_reference_dialog import ReferenceDialog
 from heater_selection import limit
 from heater_settings import SettingsDialog, dialog_actions, load_settings, save_settings
@@ -148,7 +149,10 @@ class HeaterLifeDialog(QDialog):
         self.over = table(["Tube", "Zone", "최근 Run", "MV · 초기 열 조건", "상태", "판정 근거"])
         pane.addWidget(self.over)
         self.over.cellDoubleClicked.connect(self.open_location)
-        button(pane, "선택 위치 상세보기", self.open_location)
+        actions = QHBoxLayout()
+        button(actions, "선택 위치 상세보기", self.open_location)
+        button(actions, "저상승률 분석 로그", self.review_low_response)
+        pane.addLayout(actions)
         self.tabs.addTab(overview, "위치 현황")
         detail = QWidget()
         pane = QVBoxLayout(detail)
@@ -181,7 +185,10 @@ class HeaterLifeDialog(QDialog):
         raw_layout = QVBoxLayout(raw_page)
         self.window_choice = QComboBox()
         self.window_choice.currentIndexChanged.connect(self.draw_graph)
-        raw_layout.addWidget(self.window_choice)
+        window_bar = QHBoxLayout()
+        window_bar.addWidget(self.window_choice, 1)
+        self.log_button = button(window_bar, "분석에 사용한 로그", self.review_window)
+        raw_layout.addLayout(window_bar)
         raw_layout.addWidget(self.raw)
         self.reference = QLabel()
         self.reference.setTextFormat(Qt.PlainText)
@@ -269,6 +276,19 @@ class HeaterLifeDialog(QDialog):
         if idx < 0:
             return
         self.open_details(self.locations[idx])
+
+    def review_low_response(self):
+        opened = self.opened if self.scope.currentIndex() == 1 else None
+        chosen = choose_low_response(
+            self, low_response_windows(self.items, self.root, opened), "열린 Run" if opened else "전체 Run 이력"
+        )
+        if chosen:
+            assessment, index = chosen
+            self.open_details(assessment)
+            self.window_choice.setCurrentIndex(index)
+            self.graph_tabs.setCurrentIndex(1)
+            if self.log_button.isEnabled():
+                self.review_window()
 
     def open_details(self, chosen):
         self.selected = chosen
@@ -371,6 +391,29 @@ class HeaterLifeDialog(QDialog):
         populate(self.metrics, records)
         self.draw_graph()
 
+    def verified_trace(self, row):
+        path = self.root / row.path
+        stamp = source_stamp(path)
+        if not stamp or row.stamp not in (digest([stamp, True]), digest([stamp, False])):
+            raise ValueError(f"원본 누락 또는 변경 · 새로 고침 필요\n{path}")
+        key = path, stamp, row.tag_signature
+        if key != self.trace_key:
+            trace = load_trace(path, self.cfg.mappings.get(row.tube, {}), self.cfg.log_columns)
+            if source_stamp(path) != stamp:
+                raise ValueError(f"읽는 중 원본 변경 · 새로 고침 필요\n{path}")
+            self.trace, self.trace_key = trace, key
+        return self.trace
+
+    def review_window(self):
+        i = self.window_choice.currentIndex()
+        if self.selected and i >= 0:
+            r = self.selected.row
+            try:
+                show_window_log(self, self.root / r.path, r, self.verified_trace(r), r.windows[i])
+            except (OSError, ValueError) as exc:
+                self.draw_graph()
+                QMessageBox.information(self, "분석에 사용한 로그", str(exc))
+
     def draw_graph(self, *_):
         if not self.selected:
             return
@@ -378,19 +421,14 @@ class HeaterLifeDialog(QDialog):
             self.draw_trend()
         elif self.graph_tabs.currentIndex() == 1:
             r = self.selected.row
-            path = self.root / r.path
+            self.log_button.setEnabled(False)
             try:
-                stamp = source_stamp(path)
-                key = path, stamp, r.tag_signature
-                if key != self.trace_key:
-                    self.trace = load_trace(path, self.cfg.mappings.get(r.tube, {}), self.cfg.log_columns)
-                    self.trace_key = key
-                if r.stamp not in (digest([stamp, True]), digest([stamp, False])):
-                    raise ValueError("분석 이후 원본 변경 · 새로 고침 필요")
+                trace = self.verified_trace(r)
                 i = self.window_choice.currentIndex()
                 window = r.windows[i] if i >= 0 else None
-                chart = trace_chart(self.trace, r, self.cfg.max_gap, window)
-                self.reference.setText(reference_duration(self.trace, r, window, self.cfg))
+                chart = trace_chart(trace, r, self.cfg.max_gap, window)
+                self.reference.setText(reference_duration(trace, r, window, self.cfg))
+                self.log_button.setEnabled(window is not None)
             except (OSError, ValueError) as exc:
                 chart = QChart()
                 chart.setTitle(str(exc))
