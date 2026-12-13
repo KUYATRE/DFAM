@@ -57,6 +57,11 @@ class FluentNavigationTests(unittest.TestCase):
         self.assertTrue(next(line for line in release.splitlines() if line.startswith("### v"))
                         .startswith(f"### v{APP_VERSION} "))
 
+    def test_process_logs_open_with_latest_modified_file_first(self):
+        header = self.window.tree.header()
+        self.assertEqual(header.sortIndicatorSection(), 3)
+        self.assertEqual(header.sortIndicatorOrder(), Qt.DescendingOrder)
+
     def test_navigation_preserves_calculated_gas_and_graph_selection(self):
         data = pd.DataFrame({"Time": ["2026-10-01 00:00:00", "2026-10-01 00:01:00"]})
         for columns in (DEFAULT_N2, DEFAULT_O2):

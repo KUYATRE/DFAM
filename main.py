@@ -1,5 +1,6 @@
 import sys
 from pathlib import Path
+from functools import lru_cache
 import re
 from dataclasses import dataclass
 from threading import Event
@@ -9,7 +10,7 @@ from ui_theme import apply_chrome_input_styles, apply_shadow
 from step_statistics import calculate_step_statistics, StepStatisticsDialog
 from reference_comparison import ReferenceComparisonDialog
 from gas_usage_dialog import GasUsageDialog
-from latest_tube_logs import LatestTubeDialog, parse_log_filename
+from latest_tube_logs import LatestTubeDialog, parse_log_filename, tube_folder_number
 from boat_timeline import BoatTimelineDialog
 from heater_life_dialog import HeaterLifeDialog
 from heater_monitor import HeaterMonitor
@@ -19,7 +20,7 @@ from PySide6.QtGui import (
 )
 from PySide6.QtCore import (
     Qt, QDir, QDateTime, QPoint, QPointF, QRect, QRectF,
-    QMargins, QTimer, Signal, QSize, QDate, QSortFilterProxyModel,
+    QMargins, QTimer, QTimeZone, Signal, QSize, QDate, QSortFilterProxyModel,
     QSettings, QAbstractTableModel, QModelIndex, QObject, QRunnable, QThreadPool, Slot
 )
 from PySide6.QtWidgets import (
@@ -1445,27 +1446,24 @@ class PlotArea:
             v._ref_hline.setVisible(False)
 
     def _find_nearest_y(self, series: QLineSeries, x: float) -> float | None:
-        try:
-            pts = series.points()
-        except Exception:
-            return None
-        n = len(pts)
+        n = series.count()
         if n == 0:
             return None
 
         lo, hi = 0, n - 1
         while lo < hi:
             mid = (lo + hi) // 2
-            if pts[mid].x() < x:
+            if series.at(mid).x() < x:
                 lo = mid + 1
             else:
                 hi = mid
 
-        i = lo
-        best = i
-        if i > 0 and abs(pts[i - 1].x() - x) <= abs(pts[i].x() - x):
-            best = i - 1
-        return float(pts[best].y())
+        best = series.at(lo)
+        if lo > 0:
+            previous = series.at(lo - 1)
+            if abs(previous.x() - x) <= abs(best.x() - x):
+                best = previous
+        return best.y()
 
     def build_crosshair_text(self, x: float) -> str:
         if self._alarm_hovering:
@@ -2306,33 +2304,52 @@ class TreeFilterProxyModel(QSortFilterProxyModel):
     def __init__(self, parent=None):
         super().__init__(parent)
         self._filter_text = ""
+        self._utc = QTimeZone.utc()
 
     def setFilterText(self, text: str):
-        self._filter_text = (text or "").strip().lower()
-        self.invalidate()
+        text = (text or "").strip().lower()
+        if text != self._filter_text:
+            self.beginFilterChange()
+            self._filter_text = text
+            self.endFilterChange(self.Direction.Rows)
+
+    @staticmethod
+    @lru_cache(maxsize=8192)
+    def _name_key(name):
+        parts = tuple(int(part) if part.isdecimal() else part
+                      for part in re.split(r"(\d+)", name.casefold()))
+        return parts, name
 
     def lessThan(self, left, right):
         model = self.sourceModel()
         if not isinstance(model, QFileSystemModel):
             return super().lessThan(left, right)
 
+        if (model.isDir(left) or model.isDir(right)) and left.parent() == model.index(model.rootPath()):
+            def tube_key(index):
+                if model.isDir(index):
+                    name = model.fileName(index)
+                    number = tube_folder_number(name)
+                    if number is not None:
+                        return (0, number, self._name_key(name))
+                return (1,)
+
+            left_key, right_key = tube_key(left), tube_key(right)
+            if left_key != right_key:
+                # Qt reverses the comparator for a descending header.
+                return left_key > right_key if self.sortOrder() == Qt.DescendingOrder else left_key < right_key
+
         if left.column() == 3:
-            # Compare timestamps, not locale-dependent date display strings.
-            left_time = model.fileInfo(left).lastModified().toMSecsSinceEpoch()
-            right_time = model.fileInfo(right).lastModified().toMSecsSinceEpoch()
+            # Sorting by instant avoids a local time conversion for every comparison.
+            left_time = model.lastModified(left, self._utc)
+            right_time = model.lastModified(right, self._utc)
             if left_time != right_time:
                 return left_time < right_time
         elif left.column() != 0:
             return super().lessThan(left, right)
 
         # Natural filename order also breaks ties between identical timestamps.
-        def name_key(index):
-            name = model.fileName(index)
-            parts = tuple(int(part) if part.isdecimal() else part
-                          for part in re.split(r"(\d+)", name.casefold()))
-            return parts, name
-
-        return name_key(left) < name_key(right)
+        return self._name_key(model.fileName(left)) < self._name_key(model.fileName(right))
 
     def filterAcceptsRow(self, source_row, source_parent):
         if not self._filter_text:
@@ -2387,6 +2404,7 @@ class CsvPlotPanel(QWidget):
 
         self._y_candidates: list[str] = []
         self._step_no_col: str | None = None
+        self._step_times: pd.Series | None = None
         self._step_name_col: str | None = None
 
         self._areas: list[PlotArea] = []
@@ -3084,8 +3102,7 @@ class CsvPlotPanel(QWidget):
                 pen.setColor(pick_color())
                 s.setPen(pen)
 
-                for x, y in zip(xs.tolist(), ys.tolist()):
-                    s.append(float(x), float(y))
+                s.replaceNp(xs.to_numpy(), ys.to_numpy())
 
                 chart.addSeries(s)
                 s.attachAxis(ax_x)
@@ -3372,46 +3389,24 @@ class CsvPlotPanel(QWidget):
         ])
 
     def _step_info_at(self, t: pd.Timestamp) -> tuple[str | None, str | None]:
-        if self.df is None or "_x" not in self.df.columns or not self.x_is_datetime:
+        times = self._step_times
+        if times is None:
             return None, None
-        if self._step_no_col is None and self._step_name_col is None:
-            return None, None
-
-        d = self.df
-        cols = ["_x"]
-        if self._step_no_col and self._step_no_col in d.columns:
-            cols.append(self._step_no_col)
-        if self._step_name_col and self._step_name_col in d.columns:
-            cols.append(self._step_name_col)
-        if len(cols) <= 1:
-            return None, None
-
-        dd = d.loc[:, cols].copy()
-        dd = dd.dropna(subset=["_x"], how="any")
-        if dd.empty:
-            return None, None
-        dd = dd.sort_values("_x")
-
-        xs = pd.to_datetime(dd["_x"], errors="coerce").dropna()
-        if xs.empty:
-            return None, None
-        dd = dd.loc[xs.index]
-
-        pos = xs.searchsorted(t, side="right") - 1
+        pos = times.searchsorted(t, side="right") - 1
         if pos < 0:
             return None, None
 
-        row = dd.iloc[int(pos)]
+        row = times.index[pos]
         step_no = None
         step_name = None
 
-        if self._step_no_col and self._step_no_col in row.index:
-            v = row[self._step_no_col]
+        if self._step_no_col:
+            v = self.df.at[row, self._step_no_col]
             if pd.notna(v):
                 step_no = str(v)
 
-        if self._step_name_col and self._step_name_col in row.index:
-            v = row[self._step_name_col]
+        if self._step_name_col:
+            v = self.df.at[row, self._step_name_col]
             if pd.notna(v):
                 step_name = str(v)
 
@@ -3466,9 +3461,12 @@ class CsvPlotPanel(QWidget):
         self._full_x_min_num = None
         self._full_x_max_num = None
 
+        self._step_times = None
         if valid_dt > 0 and valid_dt >= int(len(x_series) * 0.8):
             self.x_is_datetime = True
             df["_x"] = x_dt
+            if self._step_no_col or self._step_name_col:
+                self._step_times = x_dt.dropna().sort_values(kind="stable")
             self._min_zoom_span = 2000.0
 
             self._setup_x_range_datetime(df["_x"])
@@ -3881,19 +3879,17 @@ class CsvPlotPanel(QWidget):
             self.status.setText("No internal X Axis columns, please load CSV file again")
             return
 
-        df = df0.copy()
         if self.x_is_datetime:
             start = pd.Timestamp(self.dt_start.dateTime().toPython())
             end = pd.Timestamp(self.dt_end.dateTime().toPython())
-            df = df[df["_x"].between(start, end, inclusive="both")]
         else:
             start = float(self.num_start.value())
             end = float(self.num_end.value())
             if start > end:
                 start, end = end, start
-            df = df[df["_x"].between(start, end, inclusive="both")]
 
-        if df.empty:
+        in_range = df0["_x"].between(start, end, inclusive="both")
+        if not in_range.any():
             self.status.setText("No data in selected range (X Axis)")
             self._clear_plot_all()
             return
@@ -3907,18 +3903,16 @@ class CsvPlotPanel(QWidget):
                 if c:
                     need_cols.add(c)
 
-        use_cols = [c for c in need_cols if c in df.columns]
-        df = df.loc[:, use_cols].copy()
+        use_cols = [c for c in need_cols if c in df0.columns]
+        df = df0.loc[in_range, use_cols].copy()
 
         for c in use_cols:
             if c == "_x":
                 continue
             df[c] = pd.to_numeric(df[c], errors="coerce")
-        df = df.dropna(subset=["_x"], how="any")
-        if df.empty:
-            self.status.setText("No sufficient data to plot (NaN deleted)")
-            self._clear_plot_all()
-            return
+        if self.x_is_datetime:
+            # Use local wall time just as the Qt date controls do.
+            df["_x"] = [int(t.timestamp() * 1000) for t in df["_x"].array.to_pydatetime()]
 
         events = self._load_alarm_events()
         if events is not None and not events.empty and self.x_is_datetime:
@@ -4008,10 +4002,8 @@ class CsvPlotPanel(QWidget):
                     pen.setWidthF(1.6)
                     pen.setColor(pick_color())
                     series.setPen(pen)
-                    for x, y in zip(df.loc[samples.index, "_x"], samples):
-                        if self.x_is_datetime:
-                            x = int(pd.Timestamp(x).to_pydatetime().timestamp() * 1000)
-                        series.append(float(x), float(y))
+                    series.replaceNp(df.loc[samples.index, "_x"].to_numpy(dtype="float64"),
+                                     samples.to_numpy(dtype="float64"))
                     chart.addSeries(series)
                     series.attachAxis(ax_x)
                     series.attachAxis(axis)
@@ -4184,7 +4176,7 @@ class MainWindow(FluentWindow):
 
         self.tree.setAnimated(True)
         self.tree.setSortingEnabled(True)
-        self.tree.sortByColumn(3, Qt.AscendingOrder)
+        self.tree.sortByColumn(3, Qt.DescendingOrder)
         self.tree.doubleClicked.connect(self.on_tree_double_clicked)
         self.tree.setMinimumWidth(210)
         self.tree.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Expanding)

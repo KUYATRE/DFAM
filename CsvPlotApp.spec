@@ -10,7 +10,8 @@ a = Analysis(
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    excludes=[],
+    # Optional packages on the build PC otherwise inflate the one-file extraction.
+    excludes=['torch', 'cv2', 'scipy', 'transformers', 'matplotlib'],
     noarchive=False,
     optimize=0,
 )
@@ -22,7 +23,7 @@ exe = EXE(
     a.binaries,
     a.datas,
     [],
-    name='LogPlotter_v3.26.0',
+    name='LogPlotter_v3.27.0',
     icon='icons/LP_icon_big.ico',
     debug=False,
     bootloader_ignore_signals=False,

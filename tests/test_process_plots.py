@@ -8,6 +8,7 @@ from unittest.mock import patch
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtWidgets import QApplication
+import pandas as pd
 from main import CsvPlotPanel
 
 
@@ -71,3 +72,23 @@ class ProcessPlotTests(unittest.TestCase):
                 self.assertEqual(self.panel.dt_end.dateTime().toPython(),
                                  datetime.fromisoformat(f"{day} 12:00:02.625"))
                 self.assertEqual(self.area.left_series[0].count(), 3)
+
+    def test_step_lookup_uses_latest_sample_at_cursor_and_refreshes_on_file_switch(self):
+        path = self.root / "steps.csv"
+        path.write_text("Time,Temp,Step No,Step Name\n"
+                        "2026-11-24 12:01,10,3,Hold\n"
+                        "2026-11-24 12:00,20,1,Start\n"
+                        "2026-11-24 12:00,30,2,Heat\n", encoding="utf-8")
+        self.panel.load_csv(path)
+        for clock, expected in (("11:59", (None, None)), ("12:00", ("2", "Heat")),
+                                ("12:01", ("3", "Hold"))):
+            self.assertEqual(self.panel._step_info_at(pd.Timestamp(f"2026-11-24 {clock}")), expected)
+        self.load_day("2026-11-25")
+        self.assertEqual(self.panel._step_info_at(pd.Timestamp("2026-11-25")), (None, None))
+
+    def test_crosshair_reads_nearest_sample_including_endpoints_and_ties(self):
+        self.load_day("2026-11-24")
+        series = self.area.left_series[0]
+        start = series.at(0).x()
+        for offset, expected in ((-1, 10), (500, 10), (501, 99), (3000, 11)):
+            self.assertEqual(self.area._find_nearest_y(series, start + offset), expected)

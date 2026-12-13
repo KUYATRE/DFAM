@@ -50,8 +50,13 @@ class TreeSortingTests(unittest.TestCase):
         self.proxy = TreeFilterProxyModel()
         self.proxy.setSourceModel(self.model)
         self.source_root = self.model.index(str(self.root))
+        self.wait_for_rows(self.source_root, len(dates))
+
+    def wait_for_rows(self, parent, count):
+        if self.model.canFetchMore(parent):
+            self.model.fetchMore(parent)
         deadline = time.monotonic() + 5
-        while self.model.rowCount(self.source_root) != len(dates):
+        while self.model.rowCount(parent) != count:
             self.app.processEvents()
             if time.monotonic() > deadline:
                 self.fail("File system model did not finish loading")
@@ -64,9 +69,9 @@ class TreeSortingTests(unittest.TestCase):
         self.app.processEvents()
         self.temp.cleanup()
 
-    def names(self, column, order):
+    def names(self, column, order, folder=None):
         self.proxy.sort(column, order)
-        root = self.proxy.mapFromSource(self.source_root)
+        root = self.proxy.mapFromSource(self.model.index(str(folder or self.root)))
         return [self.proxy.index(row, 0, root).data()
                 for row in range(self.proxy.rowCount(root))]
 
@@ -78,6 +83,31 @@ class TreeSortingTests(unittest.TestCase):
         expected = [f"log{n}.csv" for n in (1, 2, 10, 11, 20, 21)]
         self.assertEqual(self.names(0, Qt.AscendingOrder), expected)
         self.assertEqual(self.names(0, Qt.DescendingOrder), expected[::-1])
+
+    def test_root_tubes_stay_in_numeric_order_while_their_files_follow_the_header(self):
+        tubes = ["TUBE01", "RPCVD10-2", "ARCVD1-3", "TUBE04", "ARCVD1-5", "RPCVD10-6", "TUBE10"]
+        for i, name in enumerate(reversed(tubes)):
+            folder = self.root / name
+            folder.mkdir()
+            os.utime(folder, (100000 + i, 100000 + i))
+        (self.root / "Archive").mkdir()
+        folder = self.root / "TUBE01"
+        for name in self.chronological:
+            path = folder / name
+            path.touch()
+            stamp = (self.root / name).stat().st_mtime
+            os.utime(path, (stamp, stamp))
+        self.wait_for_rows(self.source_root, len(tubes) + 1 + len(self.chronological))
+        child = self.model.index(str(folder))
+        self.wait_for_rows(child, len(self.chronological))
+        natural = [f"log{n}.csv" for n in (1, 2, 10, 11, 20, 21)]
+        for column, order, files in ((3, Qt.DescendingOrder, self.chronological[::-1]),
+                                     (0, Qt.AscendingOrder, natural),
+                                     (0, Qt.DescendingOrder, natural[::-1]),
+                                     (3, Qt.AscendingOrder, self.chronological)):
+            with self.subTest(column=column, order=order):
+                self.assertEqual(self.names(column, order)[:len(tubes)], tubes)
+                self.assertEqual(self.names(column, order, folder), files)
 
     def test_search_keeps_date_order_and_source_mapping(self):
         self.proxy.setFilterText("log1")

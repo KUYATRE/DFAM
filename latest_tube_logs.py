@@ -43,8 +43,13 @@ def parse_log_filename(path: Path) -> LogMeta | None:
     return LogMeta(path, tube, recipe.strip(), job, day, time, started)
 
 
-_TUBE_FOLDER = re.compile(r"(?:TUBE\d+|(?:AR|RP)CVD\d+-\d+)\Z", re.I)
+_TUBE_FOLDER = re.compile(r"(?:TUBE|(?:AR|RP)CVD\d+-)(\d+)", re.I)
 _OTHER_LOG_FOLDERS = {"alarmhistorylog", "recipehistorylog", "recipedailyhistorylog", "proclog"}
+
+
+def tube_folder_number(name: str) -> int | None:
+    match = _TUBE_FOLDER.fullmatch(name)
+    return int(match[1]) if match else None
 
 
 def recipe_log_directories(root: Path, cancelled, excluded=()):
