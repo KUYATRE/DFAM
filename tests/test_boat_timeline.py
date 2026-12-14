@@ -15,6 +15,7 @@ from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
 from boat_history import BoatGap, RunIndex, load_boat_history
+import boat_history
 from boat_timeline import BoatTimelineDialog, PHASES, RunBars, gap_segments, standard_times
 from step_statistics import StepStatisticsDialog
 
@@ -59,19 +60,102 @@ class BoatHistoryTests(unittest.TestCase):
             QTest.qWait(10)
         self.assertIsNone(dialog.scan)
 
+    def test_step_history_fallback_in_both_views_and_refresh(self):
+        daily = self.root / "RecipeDailyHistoryLog"
+        history = self.root / "configured history"
+        tube = history / "TUBE03"
+        tube.mkdir(parents=True)
+        header = "Time,Job ID,MBoat1,MBoat1_RunCnt,MBoat2,MBoat2_RunCnt,Recipe Name,Step No, Abort\n"
+        first = tube / "증착_A_20261127_001000_AB.csv"
+        first.write_text(header
+                         + "2026-11-26 23:50:00,0007,001,4,002,9,증착_A,0,0\n"
+                         + "2026-11-27 00:10:00,0007,001,5,002,10,증착_A,3,0\n", encoding="cp949")
+        second = tube / "R_A_20261127_0120.csv"
+        second.write_text(header
+                          + "2026-11-27 01:00:00,8,001,5,002,10,R_A,1,0\n"
+                          + "2026-11-27 01:20:00,8,001,6,002,11,R_A,9,0\n", encoding="utf-8-sig")
+        unassigned = tube / "Test_20261127_0300.csv"
+        unassigned.write_text(header + "2026-11-27 03:00:00,0,0,0,0,0,Test,0,1\n", encoding="utf-8")
+        dialog = BoatTimelineDialog(daily, history_dir=history)
+        self.addCleanup(self.close_dialog, dialog)
+        self.wait_loaded(dialog)
+        self.assertEqual(dialog.loaded_directory, history)
+        self.assertEqual(dialog.path_label.text(), str(history))
+        self.assertEqual(dialog.issues, [])
+        self.assertEqual([r.boat for r in dialog.details.runs], ["001", "002", "001", "002"])
+        run = dialog.details.runs[0]
+        self.assertEqual((run.start, run.end), (datetime(2026, 11, 26, 23, 50), datetime(2026, 11, 27, 0, 10)))
+        self.assertEqual((run.job, run.recipe, run.count, run.step, run.kind, run.streak),
+                         ("0007", "증착_A", "5", "0~3", "ABORT", 1))
+        self.assertEqual(dialog.details.runs[-1].kind, "REWORK")
+        dialog.view_mode.setCurrentText("Tube 기준")
+        self.assertIn("운전 3건", dialog.summary.text())
+        self.assertIn("Abort 2건", dialog.summary.text())
+        self.assertEqual(len(dialog.details.runs), 5)
+        dialog.boat.setCurrentText("002")
+        gaps = [g for lane in dialog.timeline_model.lane_gaps for g in lane]
+        self.assertEqual([(g.previous.boat, g.following.boat) for g in gaps], [("002", "002")])
+        dialog.abort_only.setChecked(True)
+        self.assertEqual([r.count for r in dialog.details.runs], ["10"])
+
+        daily.mkdir()
+        second.write_text(second.read_text(encoding="utf-8-sig")
+                          + "2026-11-27 01:21:00,8,001,6,002,12,R_A,10,1\n", encoding="utf-8-sig")
+        with patch("boat_history._read_file", wraps=boat_history._read_file) as read:
+            dialog.reload()
+            self.wait_loaded(dialog)
+            self.assertEqual([call.args[0] for call in read.call_args_list], [second])
+        self.assertEqual([r.streak for r in dialog.details.runs], [1, 2])
+
+        (daily / "TUBE01_261127.csv").write_text(HEADER +
+            "1,B,1,R,2,,,2026-11-27 01:00:00,2026-11-27 02:00:00,NORMAL\n", encoding="utf-8")
+        dialog.reload()
+        self.wait_loaded(dialog)
+        self.assertEqual(dialog.loaded_directory, daily)
+        self.assertEqual(dialog.index.boats, {"B"})
+
+    def test_only_requested_step_files_are_opened_until_next_query(self):
+        history = self.root / "RecipeHistoryLog"
+        history.mkdir()
+        for day in ("20261101", "20261126", "20261127"):
+            iso_day = datetime.strptime(day, "%Y%m%d").date()
+            (history / f"R_A_{day}_123000.csv").write_text(
+                f"Time,Boat ID,Boat Run Cnt,Status\n{iso_day} 12:30:00,007,9,NORMAL\n", encoding="utf-8")
+        with patch("boat_history._read_file", wraps=boat_history._read_file) as read:
+            dialog = BoatTimelineDialog(history)
+            self.addCleanup(self.close_dialog, dialog)
+            self.wait_loaded(dialog)
+            self.assertEqual([c.args[0].name for c in read.call_args_list],
+                             ["R_A_20261126_123000.csv", "R_A_20261127_123000.csv"])
+            self.assertEqual([(r.count, r.status) for r in dialog.details.runs], [("9", "NORMAL")] * 2)
+            read.reset_mock()
+            dialog.first.setDate(QDate(2026, 11, 1))
+            dialog.last.setDate(QDate(2026, 11, 1))
+            QTest.qWait(30)
+            read.assert_not_called()
+            dialog.query_button.click()
+            self.wait_loaded(dialog)
+            self.assertEqual([c.args[0].name for c in read.call_args_list], ["R_A_20261101_123000.csv"])
+            self.assertEqual([r.start.day for r in dialog.details.runs], [1])
+            self.assertEqual(dialog.issues, [])
+
     def close_dialog(self, dialog):
         dialog.close()
         dialog.deleteLater()
         QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
 
-    def test_recent_preview_is_completed_with_older_runs_and_overlapping_intervals(self):
+    def test_daily_query_excludes_older_files_and_indexes_requested_overlaps(self):
         self.write("TUBE01", "TUBE01_261123.csv",
                    "0,0012,0,R,1,,,2026-11-23 10:00:00,2026-11-23 11:00:00,ABORT\n"
                    "0,0033,0,R,1,,,2026-11-23 10:00:00,2026-11-28 11:00:00,NORMAL\n")
-        previews = []
-        runs, _ = load_boat_history(self.root, preview=previews.append)
-        self.assertEqual(len(previews), 1)
-        self.assertEqual(len(previews[0]), 5)
+        with patch("boat_history._read_file", wraps=boat_history._read_file) as read:
+            dialog = BoatTimelineDialog(self.root)
+            self.addCleanup(self.close_dialog, dialog)
+            self.wait_loaded(dialog)
+            self.assertEqual({c.args[0].name for c in read.call_args_list}, {"TUBE01_261127.csv", "TUBE02_261127.csv"})
+            dialog.recent_days(7)
+            self.wait_loaded(dialog)
+        runs = dialog.index.runs
         self.assertEqual([r.streak for r in runs if r.boat == "0012"], [1, 2, 3, 0, 1])
         selected = RunIndex(runs).between(datetime(2026, 11, 28), datetime(2026, 11, 29))
         self.assertEqual([r.boat for r in selected], ["0033"])
@@ -83,8 +167,11 @@ class BoatHistoryTests(unittest.TestCase):
         self.wait_loaded(dialog)
         for days in (1, 2, 7):
             dialog.recent_days(days)
+            self.wait_loaded(dialog)
             self.assertEqual(dialog.first.date().daysTo(dialog.last.date()), days - 1)
         dialog.first.setDate(QDate(2026, 11, 27))
+        dialog.query_button.click()
+        self.wait_loaded(dialog)
         dialog.abort_only.setChecked(True)
         self.assertEqual(len(dialog.details.runs), 3)
         dialog.tube.setCurrentText("TUBE02")
@@ -149,14 +236,14 @@ class BoatHistoryTests(unittest.TestCase):
         self.assertEqual(list(index.gaps_between(outer.end, reset.start, boat="33")), [])
 
     def test_cycle_start_when_abort_repeats_count_or_first_attempt_fails(self):
-        self.write("TUBE01", "cycle.csv",
+        self.write("TUBE01", "cycle_261127.csv",
                    "1,007,1,R,1,,,2026-11-27 00:00:00,2026-11-27 01:00:00,NORMAL\n"
                    "2,007,2,R,1,,,2026-11-27 04:00:00,2026-11-27 05:00:00,REWORK\n"
                    "3,007,0,R,1,,,2026-11-27 06:00:00,2026-11-27 07:00:00,ABORT\n"
                    "3,007,1,R,1,,,2026-11-27 08:00:00,2026-11-27 09:00:00,REWORK\n"
                    "4,007,3,R,1,,,2026-11-27 10:00:00,2026-11-27 11:00:00,NORMAL\n"
                    "5,007,1,R,1,,,2026-11-27 12:00:00,2026-11-27 13:00:00,NORMAL\n")
-        self.write("TUBE02", "retry.csv",
+        self.write("TUBE02", "retry_261127.csv",
                    "2,007,1,R,1,,,2026-11-27 02:00:00,2026-11-27 03:00:00,ABORT\n"
                    "6,008,1,R,1,,,2026-11-27 02:00:00,2026-11-27 03:00:00,ABORT\n")
         dialog = BoatTimelineDialog(self.root)
@@ -178,6 +265,8 @@ class BoatHistoryTests(unittest.TestCase):
         dialog.show()
         self.wait_loaded(dialog)
         dialog.first.setDate(QDate(2026, 11, 27))
+        dialog.query_button.click()
+        self.wait_loaded(dialog)
         dialog.scale.setCurrentText("폭 맞춤")
         bars = dialog.timeline.itemDelegate()
         viewport = dialog.timeline.viewport()
@@ -211,22 +300,23 @@ class BoatHistoryTests(unittest.TestCase):
     def test_gap_hover_distinguishes_tube_idle_from_incoming_boat_wait(self):
         self.root = self.root / "line"
         self.root.mkdir()
-        self.write("T1", "a.csv",
+        self.write("T1", "T1_261127.csv",
                    "1,A,1,R,1,,,2026-11-27 06:00:00,2026-11-27 07:00:00,NORMAL\n"
                    "2,B,2,R,1,,,2026-11-27 07:10:00,2026-11-27 08:00:00,NORMAL\n")
-        self.write("T2", "b.csv",
+        self.write("T2", "T2_261127.csv",
                    "3,B,1,R,1,,,2026-11-27 03:00:00,2026-11-27 05:00:00,NORMAL\n")
         dialog = BoatTimelineDialog(self.root)
         self.addCleanup(self.close_dialog, dialog)
         dialog.show()
         self.wait_loaded(dialog)
         dialog.recent_days(1)
+        self.wait_loaded(dialog)
         dialog.scale.setCurrentText("폭 맞춤")
         model, view = dialog.timeline_model, dialog.timeline
         delegate, viewport = view.itemDelegate(), view.viewport()
         for mode, lane in (("Boat 기준", "B"), ("Tube 기준", "T1")):
             dialog.view_mode.setCurrentText(mode)
-            self.app.processEvents()
+            QTest.qWait(50)  # Let the stretched header and scrollbars settle before targeting a narrow gap.
             self.assertIsNone(delegate.hovered_gap)
             row = next(i for i, (name, _) in enumerate(model.lanes) if name == lane)
             item = model.index(row, 0)
@@ -264,7 +354,7 @@ class BoatHistoryTests(unittest.TestCase):
         self.assertNotIn(last, index.previous_boat_end)
 
     def test_boat_order_follows_latest_visible_end_and_tube_order_stays_numeric(self):
-        self.write("TUBE06", "a.csv",
+        self.write("TUBE06", "TUBE06_261127.csv",
                    "1,ZZ,1,R,1,,,2026-11-27 01:00:00,2026-11-27 09:00:00,NORMAL\n"
                    "2,AA,1,R,1,,,2026-11-27 06:00:00,2026-11-27 06:30:00,ABORT\n")
         dialog = BoatTimelineDialog(self.root)

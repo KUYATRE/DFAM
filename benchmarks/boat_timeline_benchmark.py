@@ -1,4 +1,4 @@
-"""Measure first paint, complete history load and date changes on Windows/Qt.
+"""Measure initial display and selected-period queries on Windows/Qt.
 
 python benchmarks/boat_timeline_benchmark.py --days 365
 python benchmarks/boat_timeline_benchmark.py --folder RecipeDailyHistoryLog
@@ -60,10 +60,14 @@ def measure(app, folder):
         times = []
         for _ in range(7):
             dialog.recent_days(3)
-            app.processEvents()
+            while dialog.scan is not None:
+                app.processEvents()
+                sleep(.002)
             t = perf_counter()
             dialog.recent_days(days)
-            app.processEvents()
+            while dialog.scan is not None:
+                app.processEvents()
+                sleep(.002)
             dialog.repaint()
             app.processEvents()
             times.append(1000 * (perf_counter() - t))

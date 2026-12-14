@@ -19,7 +19,7 @@ from PySide6.QtWidgets import (
 )
 from qfluentwidgets import CheckBox, PushButton, SubtitleLabel, TableItemDelegate, TableView
 
-from boat_history import RunIndex, load_boat_history
+from boat_history import RunIndex, index_history_filenames, load_boat_history
 from fluent_ui import FluentComboBox, FluentDateEdit
 
 
@@ -195,6 +195,8 @@ class TimelineModel(QAbstractTableModel):
         return (moment - self.start) / (self.end - self.start)
 
     def wait_label(self, run):
+        if not run.boat:
+            return "Boat ID 미기록"
         previous_end = self.previous_boat_end.get(run)
         if previous_end is None:
             value = "이전 Run 기록 없음"
@@ -296,7 +298,7 @@ class RunBars(TableItemDelegate):
     @staticmethod
     def label(run, by_tube):
         if by_tube:
-            return run.boat
+            return run.boat or "ID 미기록"
         if run.kind == "NORMAL":
             return run.count or "—"
         return f"A{run.streak}" if run.streak > 1 else run.kind[0]
@@ -390,7 +392,7 @@ class RunBars(TableItemDelegate):
         if hit:
             _, run, bar = hit
             self.set_hover(bar, run=run)
-            lines = [f"Boat {run.boat} · {run.tube} · Run count {run.count or '—'}", f"{run.status} · {run.recipe}",
+            lines = [f"Boat {run.boat or '미기록'} · {run.tube} · Run count {run.count or '—'}", f"{run.status} · {run.recipe}",
                      f"{run.start} ~ {run.end}", f"Job {run.job} · Step {run.step}", index.model().wait_label(run)]
             if run.streak:
                 lines.append(f"연속 Abort {run.streak}회")
@@ -404,7 +406,7 @@ class RunBars(TableItemDelegate):
                 elapsed = (gap.end - gap.start).total_seconds()
                 if model.by_tube:
                     lines = [f"{gap.following.tube} · Tube 유휴시간 {duration(elapsed)}",
-                             f"Boat {gap.previous.boat} → Boat {gap.following.boat}"]
+                             f"Boat {gap.previous.boat or '미기록'} → Boat {gap.following.boat or '미기록'}"]
                 else:
                     standard = sum(model.seconds)
                     lines = [f"Boat {gap.following.boat} · {phase}",
@@ -436,36 +438,72 @@ class RunBars(TableItemDelegate):
 
 class BoatScan(QObject):
     completed = Signal(object, object, object)
-    preview = Signal(object, object, object)
 
-    def __init__(self, directory, *, preview):
+    def __init__(self, directory, history_dir, catalog, cache, period, recent_days):
         super().__init__()
         self.directory = directory
-        self.show_preview = preview
+        self.history_dir = history_dir
+        self.catalog = catalog
+        self.cache = cache
+        self.period = period
+        self.recent_days = recent_days
         self.cancelled = Event()
 
     def run(self):
+        issues = []
+        runs = []
         try:
-            runs, issues = load_boat_history(self.directory, self.cancelled.is_set,
-                                            self.publish_recent if self.show_preview else None)
+            folders = [self.directory]
+            fallback = self.history_dir
+            if fallback is None and self.directory.name.casefold() == "recipedailyhistorylog":
+                fallback = self.directory.with_name("RecipeHistoryLog")
+            if fallback is not None and fallback != self.directory:
+                folders.append(fallback)
+            for folder in folders:
+                if self.cancelled.is_set():
+                    return
+                self.directory = folder
+                if not folder.is_dir():
+                    if folder == folders[-1]:
+                        issues.append(f"로그 폴더를 찾을 수 없습니다. {folder}")
+                    continue
+                if folder not in self.catalog:
+                    listing = index_history_filenames(folder, self.cancelled.is_set)
+                    if self.cancelled.is_set():
+                        return
+                    self.catalog[folder] = listing
+                by_day, undated = self.catalog[folder]
+                if undated:
+                    issues.append(f"{folder} · 파일명에서 날짜를 확인할 수 없는 CSV {undated}개 제외")
+                if self.recent_days and by_day:
+                    latest = max(by_day)
+                    self.period = latest - timedelta(days=self.recent_days - 1), latest
+                    self.recent_days = None
+                first, last = self.period
+                paths = [p for day, files in by_day.items() if first <= day <= last for p in files]
+                runs, errors = load_boat_history(folder, self.cancelled.is_set, paths=paths, cache=self.cache)
+                issues.extend(errors)
+                if runs:
+                    break
         except Exception as exc:
-            runs, issues = [], [str(exc)]
+            issues.append(str(exc))
         if not self.cancelled.is_set():
             self.completed.emit(self.cancelled, RunIndex(runs), issues)
-
-    def publish_recent(self, recent):
-        self.preview.emit(self.cancelled, RunIndex(recent), None)
 
 
 class BoatTimelineDialog(QDialog):
     folderChanged = Signal(str)
 
-    def __init__(self, directory, parent=None):
+    def __init__(self, directory, parent=None, *, history_dir=None):
         super().__init__(parent)
         self.setWindowTitle("Boat 이력 타임라인")
         self.setWindowFlag(Qt.WindowMaximizeButtonHint)
         self.resize(1150, 760)
         self.directory = directory
+        self.history_dir = history_dir
+        self.file_cache = {}
+        self.catalog = {}
+        self.period_pending = False
         self.index = RunIndex([])
         self.issues = []
         self.scan = None
@@ -491,11 +529,19 @@ class BoatTimelineDialog(QDialog):
         filters = QHBoxLayout()
         self.first = FluentDateEdit()
         self.last = FluentDateEdit()
+        self.first.setDate(QDate.currentDate().addDays(-1))
+        self.last.setDate(QDate.currentDate())
         self.tube = FluentComboBox()
         self.boat = FluentComboBox()
         self.abort_only = CheckBox("Abort만 보기")
-        for label, widget in (("기간", self.first), ("~", self.last), ("Tube", self.tube),
-                              ("Boat ID", self.boat)):
+        for label, widget in (("기간", self.first), ("~", self.last)):
+            filters.addWidget(QLabel(label))
+            filters.addWidget(widget)
+        self.query_button = PushButton("기간 조회")
+        self.query_button.setToolTip("파일명 날짜 기준으로 조회합니다. 대기시간과 연속 Abort는 조회한 이력에서 계산합니다.")
+        self.query_button.clicked.connect(lambda: self.query_period())
+        filters.addWidget(self.query_button)
+        for label, widget in (("Tube", self.tube), ("Boat ID", self.boat)):
             filters.addWidget(QLabel(label))
             filters.addWidget(widget)
         filters.addWidget(self.abort_only)
@@ -570,11 +616,13 @@ class BoatTimelineDialog(QDialog):
         split.addWidget(self.table)
         split.setSizes([400, 200])
         layout.addWidget(split, 1)
-        for signal in (self.first.dateChanged, self.last.dateChanged, self.tube.currentIndexChanged,
+        for signal in (self.first.dateChanged, self.last.dateChanged):
+            signal.connect(self.period_edited)
+        for signal in (self.tube.currentIndexChanged,
                        self.boat.currentIndexChanged, self.abort_only.toggled, self.view_mode.currentIndexChanged):
             signal.connect(self.apply_filters)
         self.scale.currentIndexChanged.connect(self.update_scale)
-        self.reload()
+        self.recent_days(2)
 
     def edit_timing(self):
         editor = TimingDialog(self.seconds, self)
@@ -591,23 +639,41 @@ class BoatTimelineDialog(QDialog):
         self.timeline.horizontalHeader().setMinimumSectionSize(max(16, min(120000, ceil(pixels * hours))))
 
     def browse(self):
-        path = QFileDialog.getExistingDirectory(self, "RecipeDailyHistoryLog 폴더 선택", str(self.directory))
+        path = QFileDialog.getExistingDirectory(self, "RecipeDailyHistoryLog 또는 RecipeHistoryLog 폴더 선택",
+                                                str(self.loaded_directory or self.directory))
         if path:
             self.directory = Path(path)
+            self.file_cache = {}
+            self.catalog = {}
+            self.loaded_directory = None
             self.folderChanged.emit(path)
-            self.reload()
+            self.query_period()
 
     def reload(self):
+        self.catalog = {}
+        self.query_period()
+
+    def period_edited(self):
         if self.scan:
             self.scan.cancelled.set()
-        self.scan = BoatScan(self.directory, preview=self.directory != self.loaded_directory)
-        self.preview_dates = None
-        self.scan.completed.connect(self.loaded, Qt.QueuedConnection)
-        self.scan.preview.connect(self.loaded, Qt.QueuedConnection)
+            self.scan = None
+        self.period_pending = True
         self.index, self.issues = RunIndex([]), []
         self.apply_filters()
-        self.path_label.setText(str(self.directory))
         self.issue_button.hide()
+
+    def query_period(self, recent_days=None):
+        self.period_edited()
+        period = self.first.date().toPython(), self.last.date().toPython()
+        if recent_days is not None:
+            today = datetime.today().date()
+            period = today - timedelta(days=recent_days - 1), today
+        if recent_days is None and period[0] > period[1]:
+            return
+        self.period_pending = False
+        self.scan = BoatScan(self.directory, self.history_dir, self.catalog, self.file_cache, period, recent_days)
+        self.scan.completed.connect(self.loaded, Qt.QueuedConnection)
+        self.apply_filters()
         QThreadPool.globalInstance().start(QRunnable.create(self.scan.run))
 
     @Slot(object, object, object)
@@ -615,7 +681,9 @@ class BoatTimelineDialog(QDialog):
         if not self.scan or token is not self.scan.cancelled:
             return
         self.index, self.issues = index, issues or []
-        keep_filters = self.directory == self.loaded_directory
+        source = self.scan.directory
+        self.path_label.setText(str(source))
+        keep_filters = source == self.loaded_directory
         for box, values in ((self.tube, index.tubes), (self.boat, index.boats)):
             selected = box.currentText() if keep_filters else None
             with QSignalBlocker(box):
@@ -625,29 +693,18 @@ class BoatTimelineDialog(QDialog):
                     box.addItem(value)
                 if selected in values:
                     box.setCurrentText(selected)
-        dates = (self.first.date(), self.last.date())
-        if index.runs and (not keep_filters or dates == self.preview_dates):
-            self.set_recent_dates(2)
-            if issues is None:
-                self.preview_dates = (self.first.date(), self.last.date())
-        self.loaded_directory = self.directory if index.runs else None
-        if issues is not None:
-            self.scan = None
+        with QSignalBlocker(self.first), QSignalBlocker(self.last):
+            first, last = self.scan.period
+            self.first.setDate(QDate(first))
+            self.last.setDate(QDate(last))
+        self.loaded_directory = source
+        self.scan = None
         self.issue_button.setVisible(bool(self.issues))
         self.issue_button.setText(f"로그 확인 ({len(self.issues)})")
         self.apply_filters()
 
-    def set_recent_dates(self, days):
-        latest = self.index.latest_ends[-1].date()
-        last = QDate(latest.year, latest.month, latest.day)
-        with QSignalBlocker(self.first), QSignalBlocker(self.last):
-            self.first.setDate(last.addDays(1 - days))
-            self.last.setDate(last)
-
     def recent_days(self, days):
-        if self.index.runs:
-            self.set_recent_dates(days)
-            self.apply_filters()
+        self.query_period(recent_days=days)
 
     def show_issues(self):
         box = QMessageBox(QMessageBox.Information, "로그 확인", self.issues[0], parent=self)
@@ -664,7 +721,7 @@ class BoatTimelineDialog(QDialog):
             tube = self.tube.currentText() if self.tube.currentIndex() > 0 else None
             boat = self.boat.currentText() if self.boat.currentIndex() > 0 else None
             matches = [r for r in self.index.between(start, end)
-                       if (not tube or tube == r.tube) and (not boat or boat == r.boat)]
+                       if (by_tube or r.boat) and (not tube or tube == r.tube) and (not boat or boat == r.boat)]
             for gap in self.index.gaps_between(start, end, boat, by_tube=by_tube, tube=tube):
                 if self.abort_only.isChecked() and (gap.previous.kind != "ABORT" or gap.following.kind != "ABORT"):
                     continue
@@ -686,17 +743,23 @@ class BoatTimelineDialog(QDialog):
             message = "운전 이력을 읽는 중…"
         elif start >= end:
             message = "종료일을 시작일 이후로 선택하세요."
+        elif self.period_pending:
+            message = "선택한 날짜의 로그를 읽으려면 기간 조회를 누르세요."
         elif matches:
-            message = (f"운전 {len(matches):,}건   ·   Abort {aborts:,}건 ({aborts / len(matches):.1%})"
+            total = len(matches)
+            if by_tube and any(r.step_history for r in matches):
+                # The two boat tracks in one tube cycle share a single history file.
+                cycles = {r.source if r.step_history else r: r.kind for r in matches}
+                total = len(cycles)
+                aborts = sum(kind == "ABORT" for kind in cycles.values())
+            message = (f"운전 {total:,}건   ·   Abort {aborts:,}건 ({aborts / total:.1%})"
                        f"   ·   표시 {len(visible):,}건")
         elif gaps:
             message = "조회 기간에 Run 사이 대기 구간만 있습니다."
         elif self.index.runs:
             message = "선택한 조건에 해당하는 운전 이력이 없습니다."
         else:
-            message = "운전 이력이 없습니다. RecipeDailyHistoryLog 폴더를 확인하세요."
-        if self.scan and self.index.runs:
-            message += "   ·   최근 파일 우선 표시 (전체 이력 확인 중)"
+            message = "선택한 기간에 운전 이력이 없습니다. RecipeDailyHistoryLog 또는 RecipeHistoryLog 폴더를 확인하세요."
         self.summary.setText(message)
 
     def done(self, result):

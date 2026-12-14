@@ -23,7 +23,7 @@ exe = EXE(
     a.binaries,
     a.datas,
     [],
-    name='LogPlotter_v3.27.0',
+    name='LogPlotter_v3.28.0',
     icon='icons/LP_icon_big.ico',
     debug=False,
     bootloader_ignore_signals=False,

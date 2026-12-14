@@ -11,6 +11,7 @@ from step_statistics import calculate_step_statistics, StepStatisticsDialog
 from reference_comparison import ReferenceComparisonDialog
 from gas_usage_dialog import GasUsageDialog
 from latest_tube_logs import LatestTubeDialog, parse_log_filename, tube_folder_number
+from boat_history import parse_history_log_filename
 from boat_timeline import BoatTimelineDialog
 from heater_life_dialog import HeaterLifeDialog
 from heater_monitor import HeaterMonitor
@@ -70,10 +71,6 @@ except Exception:
 
 NONE_ITEM = "(None)"
 DEFAULT_PROC_LOG_DIR = r"C:\hmi\System\ProcLog"
-
-
-DATE_RE8 = re.compile(r"^\d{8}$")
-TIME_RE4_6 = re.compile(r"^\d{4}(\d{2})?$")
 
 
 @dataclass(frozen=True)
@@ -280,45 +277,6 @@ def scan_logs(root_dir: Path) -> pd.DataFrame:
     )
     return df
 
-
-def parse_history_log_filename(p: Path) -> tuple[str, str, str, bool] | None:
-    """
-    history_dir 구조:
-      history_dir / (튜브 폴더명) / (레시피명)_(날짜)_(시간)[_AB].csv
-      튜브 폴더명 예: TUBE01, RPCVD1-1, ARCVD8-3
-
-    return:
-      recipe_from_filename, date_str, time_str, is_abort
-    """
-    if p.suffix.lower() != ".csv":
-        return None
-
-    tube = p.parent.name.strip()
-    if not tube:
-        return None
-
-    parts = p.stem.split("_")
-    if len(parts) < 3:
-        return None
-
-    is_abort = False
-    if parts[-1].upper() == "AB":
-        is_abort = True
-        parts = parts[:-1]
-
-    if len(parts) < 3:
-        return None
-
-    date_str = parts[-2]
-    time_str = parts[-1]
-    recipe_from_filename = "_".join(parts[:-2]).strip()
-
-    if not DATE_RE8.match(date_str):
-        return None
-    if not TIME_RE4_6.match(time_str):
-        return None
-
-    return recipe_from_filename, date_str, time_str, is_abort
 
 def extract_history_meta_from_first_row(p: Path) -> dict[str, object]:
     """
@@ -4281,10 +4239,10 @@ class MainWindow(FluentWindow):
         settings = QSettings("DFAM", "LogPlotter")
         daily = "RecipeDailyHistoryLog"
         default = self.history_dir.parent / daily
-        if not default.is_dir() and (Path.cwd() / daily).is_dir():
+        if not default.is_dir() and not self.history_dir.is_dir() and (Path.cwd() / daily).is_dir():
             default = Path.cwd() / daily
         directory = Path(settings.value("paths/boat_history_dir", str(default), type=str))
-        dialog = BoatTimelineDialog(directory, self)
+        dialog = BoatTimelineDialog(directory, self, history_dir=self.history_dir)
         dialog.folderChanged.connect(lambda path: settings.setValue("paths/boat_history_dir", path))
         dialog.exec()
         dialog.deleteLater()
