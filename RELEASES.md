@@ -55,6 +55,12 @@ git worktree add --detach ../DFAM-v2.17 v2.17
 
 ## 변경 이력
 
+### v3.28.1 — 2026-12-18
+
+- 기존 기능과 파일 형식을 유지하며 실행 진입점, 화면 구성, 공정 로그 처리와 차트 렌더링을 분리했다. 이번 내부 변경의 작업 브랜치는 `refactor/architecture-modernization`이다.
+- 파일 비교, Step·Reference 통계, History 집계와 Excel 작성은 Qt 없이 검증할 수 있다. Gas Usage의 파일 선택, 캐시 확인, 구간 계산과 보고서 생성을 나누고 Heater와 파일 메타데이터 읽기를 공유한다.
+- 합성 로그 회귀 테스트, Windows 품질 검사와 성능 비교 스크립트를 추가했다. 측정 조건과 남은 과제는 [리팩토링 보고서](docs/REFACTORING_REPORT.md)에 정리했다.
+
 ### v3.28.0 — 2026-12-13
 
 - Boat·Tube 타임라인은 RecipeDailyHistoryLog에 표시할 운전이 없으면 설정의 RecipeHistoryLog를 자동으로 읽고, 화면에 사용한 폴더를 표시한다.
