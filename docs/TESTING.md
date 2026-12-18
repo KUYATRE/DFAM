@@ -17,6 +17,25 @@ Windows에서 Python 3.14 가상환경을 준비한 뒤 프로젝트 루트에�
 성능 측정 방법과 합성 데이터 규모는 [성능 문서](PERFORMANCE.md), 버전별 결과는
 [리팩토링 보고서](REFACTORING_REPORT.md)를 참고한다.
 
+## Windows 자동 검사
+
+런타임은 `requirements.txt`로 설치한다. 검사 환경에는 추가로 다음 명령을 사용한다.
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
+.\scripts\run_tests.cmd
+.\scripts\check_quality.cmd
+Copy-Item metrics.json "$env:TEMP\dfam-prior.json"
+# 다음 변경을 적용한 뒤
+.\scripts\check_quality.cmd --compare "$env:TEMP\dfam-prior.json"
+.\scripts\run_benchmarks.cmd --repeat 3 --output "$env:TEMP\dfam-perf.json"
+```
+
+- 스크립트는 루트의 `.venv`가 있으면 우선 사용한다. 검사 스크립트 자체가 전체 테스트를 실행하므로 일반 테스트만 필요할 때는 `run_tests.cmd`로 충분하다.
+- Ruff는 E9와 F 규칙을 검사한다. Radon과 Python AST는 프로그램 함수 복잡도, 파일·클래스·함수 규모와 내부 import 관계를 `metrics.json`에 기록한다. 순환 참조가 발견되면 실패하고 규모 초과는 검토 목록으로 표시한다. 새 최상위 패키지를 만들면 `scripts/metrics.py`의 inventory에 포함한다.
+- Coverage.py는 프로그램 문장 커버리지를 콘솔과 `coverage.json`에 기록한다. 테스트, 벤치마크, 빌드, 도구와 Qt 가상 모듈은 제외한다. Windows 알림 하위 프로세스와 별도 실행 파일은 부모 커버리지에 합치지 않는다. 커버리지 하락과 새 복잡도 초과는 변경 이유와 테스트 공백을 함께 검토한다.
+- UI 테스트는 위젯 생성 전에 Fluent 테마를 초기화한다. 테스트 모의 객체는 실제 사용 모듈에서 교체한다. 예를 들어 설정은 `app.main_window.QSettings`, 이력 조회는 `process_logs.history.scan_history_logs`를 사용한다.
+
 ## 기능별 자동 검사
 
 표의 파일명은 `tests/test_<이름>.py` 기준이다. 수치는 각 테스트의 합성 입력에 대한
@@ -24,6 +43,7 @@ Windows에서 Python 3.14 가상환경을 준비한 뒤 프로젝트 루트에�
 
 | 기능 | 테스트 | 유지할 동작과 기준값 |
 |---|---|---|
+| 분석 모듈 독립성 | process_data | Qt 없이 가져오기, Step 열 우선순위, 원본 보존, 역순 시각에서 통계와 비교의 서로 다른 처리, History 스냅샷 갱신·정렬 |
 | CSV와 시간축 | process_plots, plot_characterization | CP949 한글, BOM·공백 정규화 후 중복 열 거부, 읽기 실패 시 이전 제목·데이터 유지, 밀리초 경계, 잘못된 시각, 숫자·행 번호 대체 |
 | 센서와 좌우 축 | process_plots, plot_characterization | 다른 센서가 결측이어도 피크 99 보존, 중복 시각 모두 표시, 무한대 제외, 수동 범위 역전 보정, 첫 두 선 색과 두께, 축별 초기화 |
 | 그래프 조작 | plot_characterization, process_plots | 추가·삭제·마지막 그래프 보호, 역방향 범위, 2초 미만 확대 거부, 마우스 드래그·전체 범위 복원·더블클릭 기준선, Crosshair 근접값·동률·양 끝·Step 표시 |

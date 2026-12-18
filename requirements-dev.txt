@@ -1,0 +1,4 @@
+# Install after requirements.txt in the Windows test environment.
+coverage==7.18.0
+radon==6.0.1
+ruff==0.17.8
