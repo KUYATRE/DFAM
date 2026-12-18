@@ -60,7 +60,7 @@ class LatestTubeTests(unittest.TestCase):
         self.write(a, "TUBE01_R2_J2_20261126_1200.csv")
         other = self.write(b, latest.name)
         settings = QSettings(str(self.root / "ui.ini"), QSettings.IniFormat)
-        with patch("main.QSettings", return_value=settings), patch("gas_usage_dialog.QSettings", return_value=settings):
+        with patch("app.main_window.QSettings", return_value=settings), patch("gas_usage_dialog.QSettings", return_value=settings):
             window = MainWindow(self.root, self.root, self.root, self.root)
         self.addCleanup(window.deleteLater)
         self.addCleanup(window.close)

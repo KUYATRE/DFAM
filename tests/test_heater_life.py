@@ -399,7 +399,7 @@ class UiTests(unittest.TestCase):
             prefs = QSettings(str(root / "paths.ini"), QSettings.IniFormat)
             for day in range(5):
                 trace(day).to_csv(root / f"r{day}.csv", index=False)
-            with patch("main.QSettings", return_value=prefs), patch("heater_monitor.database_path", return_value=root / "diag.db"):
+            with patch("app.main_window.QSettings", return_value=prefs), patch("heater_monitor.database_path", return_value=root / "diag.db"):
                 window = MainWindow(root, root, root, root)
             monitor = window.heater_monitor
 

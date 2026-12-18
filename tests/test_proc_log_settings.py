@@ -20,7 +20,7 @@ class ProcLogSettingsTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.root = Path(self.temp.name)
         self.settings = QSettings(str(self.root / "settings.ini"), QSettings.IniFormat)
-        self.settings_patch = patch("main.QSettings", return_value=self.settings)
+        self.settings_patch = patch("app.main_window.QSettings", return_value=self.settings)
         self.settings_patch.start()
         self.menu_patch = patch.object(MainWindow, "_install_system_menu", lambda self: None)
         self.menu_patch.start()
@@ -68,7 +68,7 @@ class ProcLogSettingsTests(unittest.TestCase):
         self.assertEqual(window.root_dir, self.root.resolve())
         self.assertEqual(window.plot_panel.proc_log_dir, target.resolve())
         self.assertEqual(Path(self.settings.value("paths/proc_log_dir")), target.resolve())
-        with patch("main.GasUsageDialog") as dashboard, patch("main.apply_chrome_input_styles"):
+        with patch("app.plot_panel.GasUsageDialog") as dashboard, patch("app.plot_panel.apply_chrome_input_styles"):
             window.plot_panel.show_gas_usage()
             dashboard.assert_called_once_with(target.resolve(), window.plot_panel)
         restored = self.window()

@@ -16,17 +16,20 @@ from gas_usage import CalculationCancelled, CM3_PER_FT3, DEFAULT_N2, DEFAULT_O2
 from main import MainWindow
 
 
+# Configure during discovery, before any test creates widgets. Refreshing the
+# global Fluent theme after chart dialogs have been destroyed can crash Qt.
+_app = QApplication.instance() or QApplication([])
+configure_fluent(_app)
+
+
 class FluentNavigationTests(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        cls.app = QApplication.instance() or QApplication([])
-        configure_fluent(cls.app)
+    app = _app
 
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.root = Path(self.temp.name)
         self.settings = QSettings(str(self.root / "ui.ini"), QSettings.IniFormat)
-        with patch("main.QSettings", return_value=self.settings), patch("gas_usage_dialog.QSettings", return_value=self.settings):
+        with patch("app.main_window.QSettings", return_value=self.settings), patch("gas_usage_dialog.QSettings", return_value=self.settings):
             self.window = MainWindow(self.root, self.root, self.root, proc_log_dir=self.root)
         self.window.show()
         self.app.processEvents()
@@ -102,7 +105,7 @@ class FluentNavigationTests(unittest.TestCase):
         gas = self.window.gas_page
         with patch("gas_usage_dialog.calculate_monthly_usage", side_effect=slow_scan):
             gas.start_calculation()
-            with patch("main.AppSettingsDialog") as settings, patch("main.QMessageBox.information") as notice:
+            with patch("app.main_window.AppSettingsDialog") as settings, patch("main.QMessageBox.information") as notice:
                 self.window.open_settings_dialog()
                 settings.assert_not_called()
                 notice.assert_called_once()

@@ -273,3 +273,32 @@ def _inputs(panel, root):
 
     root.addWidget(panel.ctrl_widget)
     panel.ctrl_widget.setVisible(False)
+
+
+def arrange_graphs(grid: QGridLayout, areas: list[PlotArea], cols: int) -> None:
+    while grid.count():
+        item = grid.takeAt(0)
+        w = item.widget()
+        if w is not None:
+            grid.removeWidget(w)
+            w.setParent(None)
+
+    n = len(areas)
+    if n == 0:
+        return
+
+    for r in range(50):
+        grid.setRowStretch(r, 0)
+    for c in range(5):
+        grid.setColumnStretch(c, 0)
+
+    rows = (n + cols - 1) // cols
+    for i, area in enumerate(areas):
+        r = i // cols
+        c = i % cols
+        grid.addWidget(area.widget, r, c)
+
+    for r in range(rows):
+        grid.setRowStretch(r, 1)
+    for c in range(cols):
+        grid.setColumnStretch(c, 1)

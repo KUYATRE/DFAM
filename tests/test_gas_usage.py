@@ -623,7 +623,6 @@ class GasUsageTests(unittest.TestCase):
         self.assertTrue(np.allclose(across_year.monthly["N2 (ft³)"],[480,480]))
 
     def test_invalid_filename_is_reported_without_reading_and_legacy_mode_remains_available(self):
-        from gas_usage import read_flow_csv
         self.write(log(["2026-10-01 00:00:00","2026-10-01 00:01:00"]),name="TUBE01_old_recipe.csv")
         with patch("gas_usage.read_flow_csv",side_effect=AssertionError("Unknown names must not be opened")):
             strict=calculate_monthly_usage(self.root,GasUsageConfig("2026-10","2026-10"))
@@ -1130,7 +1129,7 @@ class GasUsageUiTests(unittest.TestCase):
         panel.root_dir = Path("chosen_process_logs")
         panel.proc_log_dir = Path("separate_gas_logs")
         try:
-            with patch("main.GasUsageDialog") as dialog, patch("main.apply_chrome_input_styles"):
+            with patch("app.plot_panel.GasUsageDialog") as dialog, patch("app.plot_panel.apply_chrome_input_styles"):
                 panel.btn_gas_usage.click()
                 dialog.assert_called_once_with(panel.proc_log_dir, panel)
                 dialog.return_value.exec.assert_called_once()

@@ -169,7 +169,7 @@ class StepStatisticsUiTests(unittest.TestCase):
                 with patch.object(panel, "plot"):
                     panel.load_csv(path)
                 self.assertTrue(panel.btn_step_stats.isEnabled())
-                with patch("main.StepStatisticsDialog") as dialog:
+                with patch("app.plot_panel.StepStatisticsDialog") as dialog:
                     panel.show_step_statistics()
                     self.assertEqual(len(dialog.call_args.args[0].summary), 3)
                     dialog.return_value.exec.assert_called_once()

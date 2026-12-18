@@ -292,3 +292,19 @@ def write_excel(tables: dict[str, pd.DataFrame], save_path: str | Path) -> None:
             if sheet == "raw_files":
                 data = data[out_cols]
             data.to_excel(writer, index=False, sheet_name=sheet)
+
+
+class HistoryCache:
+    """The all-dates export reuses a directory snapshot until settings reload."""
+
+    def __init__(self):
+        self.directory: Path | None = None
+        self.frame: pd.DataFrame | None = None
+
+    def get(self, directory: Path | None, force: bool = False) -> pd.DataFrame:
+        if directory is None:
+            return pd.DataFrame()
+        if force or self.frame is None or self.directory != directory:
+            self.frame = scan_history_logs(directory)
+            self.directory = directory
+        return self.frame
