@@ -25,6 +25,8 @@ def connect(path):
         CREATE TABLE IF NOT EXISTS heater_replacements(
             id INTEGER PRIMARY KEY, root TEXT, tube TEXT, zone TEXT, at TEXT, reason TEXT,
             UNIQUE(root,tube,zone,at));
+        CREATE TABLE IF NOT EXISTS heater_replacement_location(
+            event INTEGER PRIMARY KEY, equipment TEXT, tube_number INTEGER);
         CREATE TABLE IF NOT EXISTS heater_baselines(
             id INTEGER PRIMARY KEY, root TEXT, tube TEXT, zone TEXT, grp TEXT, epoch INTEGER,
             effective TEXT, created TEXT, label TEXT, n INTEGER, stats TEXT, sources TEXT);
@@ -54,15 +56,17 @@ def replacements(db, root):
     return result
 
 
-def add_replacement(db, root, tube, zone, when, reason):
+def add_replacement(db, root, tube, zone, when, reason, *, position=None):
     when = datetime.fromisoformat(when).isoformat(sep=" ")
     if not reason.strip():
         raise ValueError("교체 사유를 입력하세요.")
     with db:
-        db.execute(
+        event = db.execute(
             "INSERT INTO heater_replacements(root,tube,zone,at,reason) VALUES(?,?,?,?,?)",
             (str(root), tube, zone, when, reason.strip()),
         )
+        if position:
+            db.execute("INSERT INTO heater_replacement_location VALUES(?,?,?)", (event.lastrowid, *position))
 
 
 def validate(rows, cfg, events):

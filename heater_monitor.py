@@ -1,6 +1,7 @@
 """Monitor the same per-run Heater Life diagnoses used by the dashboard."""
 
 from collections import Counter
+from dataclasses import replace
 from contextlib import closing
 from itertools import chain
 from pathlib import Path
@@ -14,6 +15,8 @@ from utils.source_metadata import source_stamp
 from heater_baseline import HOLD, NORMAL, SUSPECT, assess, connect
 from heater_life import scan, scan_sources
 from heater_settings import load_settings
+from heater_measurements import Measurements, Policy
+from heater_performance import analyze, prepare, smoothing_only
 
 
 def database_path():
@@ -46,16 +49,18 @@ class HeaterScan(QObject):
         self.cancelled = Event()
         self.previous = previous
         self.inventory = None
+        self.performance = None
 
     def revisions(self, db):
         return tuple(
             db.execute("SELECT max(id) FROM " + name + " WHERE root=?", (str(self.root),)).fetchone()[0]
-            for name in ("spike_baselines", "heater_replacements")
+            for name in ("spike_baselines", "heater_replacements", "hpi_versions")
         )
 
     def run(self):
         try:
             with background_resources(), closing(connect(self.db_path)) as db:
+                prepare(db)
                 sources = scan_sources(self.root, self.cancelled.is_set, self.history_dir, self.extra)
                 files, aborts, source_issues = sources
                 stamps = {}
@@ -67,21 +72,35 @@ class HeaterScan(QObject):
                 inventory = (self.root, self.history_dir, self.cfg, stamps, aborts, tuple(source_issues))
                 if self.cancelled.is_set():
                     return
-                if self.previous and self.previous[0] == (inventory, revisions):
-                    self.inventory, results = self.previous
-                    self.finished.emit(results, source_issues, "")
-                    return
+                previous = None
+                if self.previous:
+                    (prior, last_revisions), results, report = self.previous
+                    unchanged = (prior[:2], prior[3:], last_revisions) == (inventory[:2], inventory[3:], revisions)
+                    if unchanged and smoothing_only(prior[2], self.cfg):
+                        self.inventory = inventory, revisions
+                        self.performance = (report if prior[2] == self.cfg else
+                                            report.resmooth(Policy(**self.cfg.performance)))
+                        self.finished.emit(results, source_issues, "")
+                        return
+                    if prior[2].conditions == self.cfg.conditions:
+                        previous = report
+                measurements = Measurements(db, self.root, self.cfg, previous)
                 rows, issues = scan(
-                    self.root, self.cfg, db, self.cancelled.is_set, self.progress.emit, sources=sources
-                )
+                    self.root, self.cfg, db, self.cancelled.is_set, self.progress.emit, sources=sources,
+                    measurements=measurements, stamps=stamps)
                 db.commit()
                 if self.cancelled.is_set():
                     return
+                self.progress.emit("Tube 1 기준표 · 관측 가동시간 및 HPI 추세 계산 중…")
+                self.performance = analyze(measurements, self.cancelled.is_set)
+                if self.cancelled.is_set():
+                    return
+                revisions = self.revisions(db)
                 signature = (
                     self.root,
                     self.db_path,
-                    self.cfg,
-                    revisions,
+                    replace(self.cfg, performance={}),
+                    revisions[:2],
                     tuple((r.path, r.stamp, r.group(), r.idle_hours) for r in rows),
                 )
                 cached = HeaterScan.snapshot
@@ -94,9 +113,9 @@ class HeaterScan(QObject):
                         db.execute(
                             "SELECT max(id) FROM spike_baselines WHERE root=?", (str(self.root),)
                         ).fetchone()[0],
-                        revisions[1],
+                        *revisions[1:],
                     )
-                    HeaterScan.snapshot = (*signature[:3], revisions, signature[4]), results
+                    HeaterScan.snapshot = (*signature[:3], revisions[:2], signature[4]), results
                 if not issues and all(stamp is not None for stamp in stamps.values()):
                     self.inventory = inventory, revisions
             error = ""
@@ -121,6 +140,7 @@ class HeaterMonitor(QObject):
         self.root, self.history_dir = window.root_dir, window.history_dir
         self.cfg = load_settings(self.root)
         self.extra = self.worker = self.previous = None
+        self.performance = None
         self.alerts = set()
         self.alert_rows = []
         self.stopped = False
@@ -164,7 +184,8 @@ class HeaterMonitor(QObject):
         if not error:
             if not self.previous or self.previous[1] is not items:
                 self.publish(items, issues)
-            self.previous = (worker.inventory, items) if worker.inventory is not None else None
+            self.performance = worker.performance
+            self.previous = (worker.inventory, items, self.performance) if worker.inventory is not None else None
         self.finished.emit(items, issues, error)
 
     def reference_changed(self, items):

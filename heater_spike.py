@@ -78,9 +78,11 @@ class Response:
         )
 
 
-def evaluate_window(sec, tc, mv, power, neighbors, a, b, cfg, bad_intervals, abort_at):
+def evaluate_window(sec, tc, mv, power, neighbors, a, b, cfg, bad_intervals, abort_at, *, begin=None):
     entry = sec[a]
-    begin, end = entry + cfg.delay, entry + cfg.delay + cfg.window
+    if begin is None:
+        begin = entry + cfg.delay
+    end = begin + cfg.window
     if abort_at is not None and end >= abort_at:
         return None, "Abort 이전 분석창 미확보"
     if any(lo <= end and hi >= entry for lo, hi in bad_intervals):
@@ -114,7 +116,7 @@ def evaluate_window(sec, tc, mv, power, neighbors, a, b, cfg, bad_intervals, abo
     slope = 60 * (x_centered @ (y - y.mean())) / (x_centered @ x_centered)
     t = np.r_[begin, x[(x > begin) & (x < end)], end]
     avg_power = None
-    if np.isfinite(power[left : right + 1]).all():
+    if power is not None and np.isfinite(power[left : right + 1]).all():
         avg_power = float(
             np.trapezoid(np.interp(t, sec[left : right + 1], power[left : right + 1]), t) / cfg.window
         )

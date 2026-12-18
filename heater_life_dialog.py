@@ -41,6 +41,7 @@ from heater_baseline import (
 from heater_charts import reference_duration, trace_chart, trend_chart
 from heater_life import digest, load_trace
 from heater_monitor import HeaterScan, database_path, latest_locations
+from heater_performance_view import PerformancePage
 from heater_log_review import choose_low_response, low_response_windows, show_window_log
 from heater_reference_dialog import ReferenceDialog
 from heater_selection import limit
@@ -81,7 +82,13 @@ class HeaterLifeDialog(QDialog):
         self.status = QLabel()
         outer.addWidget(self.status)
         self.tabs = QTabWidget()
-        outer.addWidget(self.tabs)
+        self.pages = QTabWidget()
+        self.performance = PerformancePage(self)
+        self.pages.addTab(self.performance, "가열 성능 · 잔여 가동시간")
+        self.pages.addTab(self.tabs, "Step별 기존 진단 · 교체 이력")
+        self.pages.currentChanged.connect(self.page_status)
+        self.scope.currentIndexChanged.connect(self.performance.refresh)
+        outer.addWidget(self.pages)
         overview = QWidget()
         pane = QVBoxLayout(overview)
         self.summary = QLabel()
@@ -169,7 +176,7 @@ class HeaterLifeDialog(QDialog):
         self.refresh_btn.setEnabled(False)
         self.config_btn.setEnabled(False)
         self.tabs.setCurrentIndex(0)
-        self.tabs.setEnabled(False)
+        self.pages.setEnabled(False)
         if self.monitor:
             self.worker = self.monitor
             self.monitor.request(self.cfg, self.opened)
@@ -185,26 +192,38 @@ class HeaterLifeDialog(QDialog):
 
     def monitor_finished(self, items, issues, error):
         if self.worker or (
-            not error and items is not self.items and self.tabs.currentIndex() == 0
+            not error and (items is not self.items or self.monitor.performance is not self.performance.report)
+            and self.tabs.currentIndex() == 0
             and QApplication.activeModalWidget() in (None, self)
         ):
             self.loaded(items, issues, error)
 
     def loaded(self, items, issues, error):
+        performance = getattr(self.worker or self.monitor, "performance", None)
         self.worker = None
         self.items, self.issues = items, issues
-        self.tabs.setEnabled(True)
+        self.pages.setEnabled(True)
         self.tabs.setTabEnabled(1, False)
         self.refresh_btn.setEnabled(True)
         self.config_btn.setEnabled(True)
         self.selected = self.trace_key = self.trace = None
-        self.status.setText(
+        self.step_status = (
             error
             or f"기본 분석 Step {self.cfg.analysis_step} · Boat In 다다음 Step부터 Boat Out 직전까지 · MV 진입 후 {self.cfg.delay:g}초 지연 · {self.cfg.window:g}초 Spike TC 응답 · 시범 기준 {self.cfg.min_samples} Run · EWMA {self.cfg.alpha:g} · {self.cfg.consecutive}회 연속"
         )
+        self.performance_status = error or (
+            f"Tube 1 최초 Boat In Recipe · 전체 Step · MV 진입 {self.cfg.delay:g}초 후 "
+            f"{self.cfg.window:g}초 창 · 로그 기반 관측 시간 · 시범 성능 한계 예측"
+        )
+        self.page_status()
         self.overview()
+        self.performance.display(performance if not error else None)
         if error:
             self.summary.setText("로그 분석 실패")
+
+    def page_status(self, *_):
+        if not self.worker and hasattr(self, "step_status"):
+            self.status.setText(self.step_status if self.pages.currentIndex() else self.performance_status)
 
     def overview(self, *_):
         self.tabs.setTabEnabled(1, False)
@@ -253,6 +272,7 @@ class HeaterLifeDialog(QDialog):
                 self.review_window()
 
     def open_details(self, chosen):
+        self.pages.setCurrentIndex(1)
         self.selected = chosen
         r = chosen.row
         grouped = {}
@@ -465,12 +485,18 @@ class HeaterLifeDialog(QDialog):
         self.open_details(updated[(focus.row.path, scope[0])])
         self.status.setText(f"기준선 반영 · 해당 비교 조건의 {len(updated)} Run 재평가")
 
-    def replacement(self):
-        if not self.selected:
+    def replacement(self, *, run=None, zone=None):
+        if not self.selected and not run:
             return
-        r = self.selected.row
+        if run:
+            tube = run.location
+        else:
+            row = self.selected.row
+            tube, zone = row.tube, row.zone
+            if self.performance.report:
+                run = next((r for r in self.performance.report.runs.values() if r.path == row.path), None)
         dlg = QDialog(self)
-        dlg.setWindowTitle(f"{r.tube} · {r.zone} Heater 교체")
+        dlg.setWindowTitle(f"{tube} · {zone} Heater 교체")
         form = QFormLayout(dlg)
         at = QDateTimeEdit(QDateTime.currentDateTime())
         at.setCalendarPopup(True)
@@ -483,7 +509,8 @@ class HeaterLifeDialog(QDialog):
             try:
                 with closing(connect(self.db_path)) as db:
                     add_replacement(
-                        db, self.root, r.tube, r.zone, at.dateTime().toString("yyyy-MM-dd HH:mm:ss"), reason.text()
+                        db, self.root, tube, zone, at.dateTime().toString("yyyy-MM-dd HH:mm:ss"), reason.text(),
+                        position=(run.equipment, run.tube) if run else None,
                     )
             except (ValueError, sqlite3.Error) as exc:
                 QMessageBox.warning(self, "교체 기록", str(exc))

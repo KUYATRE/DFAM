@@ -24,6 +24,28 @@ from qfluentwidgets import TableWidget as QTableWidget
 
 from fluent_ui import FluentLineEdit as QLineEdit
 from heater_life import Settings, digest
+from heater_measurements import Policy
+
+
+PERFORMANCE_FIELDS = (
+    ("low", "평가 시작 온도 하한 (°C)", -273, 3000),
+    ("high", "평가 시작 온도 상한 미만 (°C)", -273, 3000),
+    ("active_mv", "관측 가동 MV 이상 (%)", 0.01, 100),
+    ("fit_min", "양의 승온창 최소 R²", 0, 1),
+    ("eol", "시범 EOL HPI (%)", 0, 99.99),
+    ("alpha", "성능 EWMA α", 0.01, 1),
+    ("min_runs", "회귀 최소 독립 Run", 3, 1000000),
+    ("min_hours", "회귀 최소 관측 폭 (hr)", 0, 1000000),
+    ("normal", "Normal HHI 이상 (%)", 0.01, 100),
+    ("attention", "Attention HHI 이상 (%)", 0.01, 100),
+    ("warning", "Warning HHI 이상 (%)", 0.01, 100),
+    ("late_days", "보충 지연 (일)", 1, 36500),
+    ("drop", "급락 경보 (%p)", 0.01, 1000),
+    ("mad_factor", "MAD 배수", 0.01, 100),
+    ("coverage", "한계일 최소 로그 커버리지 (%)", 0.01, 100),
+    ("extrapolation", "장기 외삽 경고 (관측 폭 배수)", 0.01, 1000),
+    ("min_match", "신뢰도 검토 매칭률 (%)", 0, 100),
+)
 
 
 def settings_key(root):
@@ -97,6 +119,19 @@ class SettingsDialog(QDialog):
         outer.addWidget(QLabel("현장 검증 전 시범 기준 · MV는 제어기 출력 지령(%)이며 Spike TC는 °C로 연결하세요."))
         tabs = QTabWidget()
         outer.addWidget(tabs)
+        self.performance = {}
+        policy = Policy(**cfg.performance)
+        for i, (key, title, low, high) in enumerate(PERFORMANCE_FIELDS):
+            if i in (0, 8):
+                page = QWidget()
+                controls = QFormLayout(page)
+                tabs.addTab(page, "성능·수명" if not i else "상태·신뢰도")
+                controls.addRow(QLabel("MV 수준·시간창·온도 폭은 구간 및 판정에서 공통 설정합니다."))
+            box = QSpinBox() if key in ("min_runs", "late_days") else QDoubleSpinBox()
+            box.setRange(low, high)
+            box.setValue(getattr(policy, key))
+            controls.addRow(title, box)
+            self.performance[key] = box
         form_page = QWidget()
         form = QFormLayout(form_page)
         tabs.addTab(form_page, "구간 및 판정")
@@ -169,6 +204,11 @@ class SettingsDialog(QDialog):
         for key, label in (
             ("time", "날짜·시간"),
             ("tubeid", "Tube ID"),
+            ("eqpid", "Equipment ID"),
+            ("recipeid", "Recipe ID"),
+            ("revision", "Recipe Revision"),
+            ("heatingcondition", "가열 조건 ID"),
+            ("steptype", "실행 Step Type"),
             ("recipename", "Recipe"),
             ("stepno", "Step 번호"),
             ("stepname", "Step 이름"),
@@ -233,7 +273,11 @@ class SettingsDialog(QDialog):
         cfg = Settings(**{k: box.value() for k, box in self.boxes.items()})
         cfg.log_columns = {key: box.text().strip() for key, box in self.log_columns.items() if box.text().strip()}
         try:
+            policy = Policy(**{k: box.value() for k, box in self.performance.items()})
+            cfg.performance = {} if policy == Policy() else asdict(policy)
             cfg.levels = sorted({float(v.strip()) for v in self.levels.text().split(",")})
+            if len(policy.bands(cfg.tc_width)) * len(cfg.levels) > 10000:
+                raise ValueError("Zone당 평가 Cell 수가 10,000개를 초과합니다. 범위 또는 대역 폭을 확인하세요.")
             if any(not math.isfinite(v) or not 0 < v <= 100 for v in cfg.levels):
                 raise ValueError("MV 수준은 0 초과 100 이하입니다.")
             if any(b - a <= 2 * cfg.tolerance for a, b in zip(cfg.levels, cfg.levels[1:])):

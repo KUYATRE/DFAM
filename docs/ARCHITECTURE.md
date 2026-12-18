@@ -36,6 +36,11 @@ flowchart TD
     Window --> Heat[heater_life_dialog / heater_monitor]
     Heat --> Life[heater_life / heater_spike]
     Heat --> Baseline[heater_baseline / heater_selection]
+    Life --> Measurements[heater_trace / heater_measurements]
+    Heat --> Performance[heater_performance / SQLite]
+    Performance --> Matrix[heater_matrix]
+    Performance --> Forecast[heater_forecast]
+    Heat --> Views[heater_performance_view / heater_matrix_view / heater_performance_charts]
     Life --> Discovery
     Life --> Stamp[utils.source_metadata]
     Store --> Stamp
@@ -54,7 +59,8 @@ flowchart TD
 | 통계·Reference | `step_statistics.py`, `reference_comparison.py`는 대화상자와 기존 API다. 분석과 통계 Excel 형식은 `process_logs/statistics.py`에서 관리한다. Reference 창에는 기준 로그를 읽는 함수를 전달한다. |
 | Run History | `app/history_dialog.py`는 기간, 표 모델, 막대·원 차트와 작업 수명을 관리한다. 스캔, 첫 행의 동적 열, 집계, 전체 조회 캐시와 Excel은 `process_logs/history.py`가 담당한다. |
 | Gas Usage | `gas_usage_dialog.py`, `gas_usage_cards.py`가 설정과 화면을 담당한다. `gas_usage_sources.py`가 기간·후보·중첩 그룹, `gas_usage.py`가 청크 읽기와 적분, `gas_usage_storage.py`가 디스크 정렬, `gas_usage_cache.py`가 재사용 판단, `gas_usage_report.py`가 결과표·Excel을 맡는다. |
-| Heater | `heater_life.py`의 scan에서 `heater_spike.py`로 응답을 추출한다. `heater_selection.py`와 `heater_baseline.py`가 자동 기준선·판정을 담당한다. 설정·수정은 `heater_settings.py`, `heater_reference_dialog.py`, 표시는 `heater_life_dialog.py`, `heater_widgets.py`, `heater_charts.py`, `heater_log_review.py`에서 찾는다. [판정 기준](../HEATER_DIAGNOSTICS.md)을 먼저 확인한다. |
+| Heater | `heater_life.py`의 scan과 `heater_spike.py`의 회귀 계산은 Step 진단과 전체 Step 성능 진단이 공유한다. 기존 자동 기준·승인·판정은 `heater_selection.py`와 `heater_baseline.py`에서 관리한다. 설정·수정은 `heater_settings.py`, `heater_reference_dialog.py`, 표시는 `heater_life_dialog.py`, `heater_widgets.py`, `heater_charts.py`, `heater_log_review.py`에서 찾는다. [판정 기준](../HEATER_DIAGNOSTICS.md)을 먼저 확인한다. |
+| Heater 성능·예측 | HeaterScan 작업자가 `heater_measurements.py`에 파싱한 열을 전달한다. `heater_performance.py`에서 SQLite 캐시, 기준표 버전, 최초 판정 보존을 처리한다. Tube 1 선정은 `heater_matrix.py`, 관측시간·HPI·HHI·DR·RUL은 `heater_forecast.py`를 수정한다. Qt 화면과 분석창 확인은 `heater_performance_view.py`, `heater_matrix_view.py`, `heater_performance_charts.py`에서 담당한다. |
 | Boat·Tube | `boat_history.py`가 두 이력 형식을 읽고 RunIndex, 대기 구간, Abort를 계산한다. `boat_timeline.py`가 기간 선택·필터·조회·표시를 담당한다. |
 
 루트의 기존 독립 기능 모듈은 호출 경로를 유지한다. `tests/`에는 합성 회귀 테스트, `benchmarks/`에는 측정 프로그램, `scripts/`에는 Windows 검사 도구가 있다. `icons/`, `third_party/`는 배포 리소스와 라이선스다. 로컬 로그·설비 데이터 폴더와 `build/`, `dist/`는 소스에 포함하지 않는다.
