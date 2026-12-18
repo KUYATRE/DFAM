@@ -5,6 +5,11 @@ from PySide6.QtWidgets import QWidget, QGraphicsDropShadowEffect
 from fluent_ui import polish_inputs, FluentComboBox as ChromeComboBox, FluentDateEdit as ChromeDateEdit
 from qfluentwidgets import DoubleSpinBox as ChromeDoubleSpinBox
 
+__all__ = [
+    "ChromeComboBox", "ChromeDateEdit", "ChromeDoubleSpinBox",
+    "apply_chrome_input_styles", "apply_shadow",
+]
+
 
 def apply_chrome_input_styles(root: QWidget):
     """Compatibility entry point for the existing dialogs."""

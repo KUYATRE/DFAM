@@ -8,17 +8,16 @@ from PySide6.QtCore import QDate, QMargins, QSettings, QStandardPaths, QThread, 
 from PySide6.QtGui import QColor, QPainter
 from PySide6.QtCharts import QBarCategoryAxis, QBarSeries, QBarSet, QChart, QChartView, QValueAxis
 from PySide6.QtWidgets import (
-    QAbstractItemView, QDialog, QCheckBox,
+    QAbstractItemView, QDialog,
     QFileDialog, QFormLayout, QGroupBox, QHBoxLayout, QHeaderView, QLabel,
-    QLineEdit, QMessageBox, QProgressBar, QPushButton,
-    QTableWidget, QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget,
-    QFrame, QGridLayout, QScrollArea, QSizePolicy, QStackedWidget,
+    QMessageBox, QTableWidgetItem, QVBoxLayout, QWidget,
+    QFrame, QGridLayout, QSizePolicy, QStackedWidget,
 )
 
 from ui_theme import (apply_chrome_input_styles, apply_shadow, ChromeComboBox as QComboBox,
                       ChromeDateEdit as QDateEdit, ChromeDoubleSpinBox as QDoubleSpinBox)
 from qfluentwidgets import (PushButton as QPushButton, PrimaryPushButton,
-    LineEdit as QLineEdit, CheckBox as QCheckBox, TableWidget as QTableWidget,
+    CheckBox as QCheckBox, TableWidget as QTableWidget,
     ProgressBar as QProgressBar, ScrollArea as QScrollArea, CardWidget, FluentIcon as FIF)
 from fluent_ui import FluentLineEdit as QLineEdit
 from fluent_ui import FluentTabs as QTabWidget, APP_VERSION

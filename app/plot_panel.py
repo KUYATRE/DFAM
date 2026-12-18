@@ -293,13 +293,7 @@ class CsvPlotPanel(QWidget):
             if not t or t == NONE_ITEM:
                 continue
             cols.append(t)
-        seen = set()
-        uniq = []
-        for c in cols:
-            if c not in seen:
-                uniq.append(c)
-                seen.add(c)
-        return uniq
+        return list(dict.fromkeys(cols))
 
     def _update_scale_enable_state(self):
         left_manual = (self.left_scale_mode.currentText() == "Manual")

@@ -2,10 +2,10 @@
 
 from PySide6.QtCore import QDate, Qt, Signal
 from PySide6.QtGui import QFont
-from PySide6.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QStackedWidget, QLabel
+from PySide6.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QStackedWidget
 from qfluentwidgets import (
     ComboBox, DateEdit, DateTimeEdit, DoubleSpinBox, PushButton, PrimaryPushButton,
-    LineEdit, CheckBox, TableWidget, TreeView, ListWidget, ProgressBar,
+    LineEdit, CheckBox, TableWidget, TreeView, ListWidget,
     SegmentedWidget, CardWidget, TitleLabel, SubtitleLabel, BodyLabel, CaptionLabel,
     CalendarPicker, ScrollArea, FluentStyleSheet, setTheme, setThemeColor, setFontFamilies, Theme,
 )

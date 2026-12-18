@@ -216,8 +216,6 @@ def render_comparison(area: PlotArea, paths, x_mode, y_cols, step_txt, tube_labe
     global_ymin = min(b[2] for b in bounds)
     global_ymax = max(b[3] for b in bounds)
     ax_x.setRange(global_xmin, global_xmax)
-    if global_ymin is None or global_ymax is None:
-        global_ymin, global_ymax = 0.0, 1.0
     if global_ymin == global_ymax:
         global_ymax = global_ymin + 1.0
     ax_l.setRange(global_ymin, global_ymax)
