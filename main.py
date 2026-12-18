@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from threading import Event
 
 import pandas as pd
+from process_logs import csv_data
 from ui_theme import apply_chrome_input_styles, apply_shadow
 from step_statistics import calculate_step_statistics, StepStatisticsDialog
 from reference_comparison import ReferenceComparisonDialog
@@ -284,13 +285,13 @@ def extract_history_meta_from_first_row(p: Path) -> dict[str, object]:
     'Job ID' ~ 'Recipe Name' 사이(양 끝 포함)의 모든 열을 추출한다.
     """
     try:
-        df, _ = CsvPlotPanel.read_csv_with_fallback(p, nrows=1)
+        df, _ = csv_data.read_csv_with_fallback(p, nrows=1)
         if df.empty:
             return {}
     except Exception:
         return {}
 
-    df = CsvPlotPanel._normalize_columns(df)
+    df = csv_data.normalize_columns(df)
     cols = list(df.columns)
 
     norm_map = {c: re.sub(r"[^a-z0-9]", "", str(c).strip().lower()) for c in cols}
@@ -2679,7 +2680,7 @@ class CsvPlotPanel(QWidget):
     @staticmethod
     def _load_statistics_for_comparison(path):
         df, _ = CsvPlotPanel.read_csv_with_fallback(path)
-        df = CsvPlotPanel._normalize_columns(df)
+        df = csv_data.normalize_columns(df)
         if df.empty:
             raise ValueError('The log contains no data to analyze.')
         step_col = CsvPlotPanel._detect_step_no_column_in_df(df)
@@ -2820,63 +2821,8 @@ class CsvPlotPanel(QWidget):
             parts = parts[:-2]
         return "_".join(parts) if parts else stem
 
-    @staticmethod
-    def _detect_step_no_column_in_df(df: pd.DataFrame) -> str | None:
-        cols = list(df.columns)
-        lower_map = {c: str(c).strip().lower() for c in cols}
-        candidates = [
-            "step no", "stepno", "step number", "stepnumber",
-            "step_no", "step-no", "step",
-        ]
-
-        for c in cols:
-            if lower_map[c] in candidates:
-                return c
-
-        norm_map = {c: re.sub(r"[^a-z0-9]", "", lower_map[c]) for c in cols}
-        cand_norm = [re.sub(r"[^a-z0-9]", "", s) for s in candidates]
-
-        for c in cols:
-            for cn in cand_norm:
-                if cn and cn == norm_map[c]:
-                    return c
-
-        for c in cols:
-            v = norm_map[c]
-            for cn in cand_norm:
-                if cn and cn in v:
-                    return c
-
-        return None
-
-    @staticmethod
-    def _detect_step_name_column_in_df(df: pd.DataFrame) -> str | None:
-        cols = list(df.columns)
-        lower_map = {c: str(c).strip().lower() for c in cols}
-        candidates = [
-            "step name", "stepname", "step desc", "stepdesc", "step description",
-            "recipe step name", "recipestepname",
-        ]
-
-        for c in cols:
-            if lower_map[c] in candidates:
-                return c
-
-        norm_map = {c: re.sub(r"[^a-z0-9]", "", lower_map[c]) for c in cols}
-        cand_norm = [re.sub(r"[^a-z0-9]", "", s) for s in candidates]
-
-        for c in cols:
-            for cn in cand_norm:
-                if cn and cn == norm_map[c]:
-                    return c
-
-        for c in cols:
-            v = norm_map[c]
-            for cn in cand_norm:
-                if cn and cn in v:
-                    return c
-
-        return None
+    _detect_step_no_column_in_df = staticmethod(csv_data.step_number_column)
+    _detect_step_name_column_in_df = staticmethod(csv_data.step_name_column)
 
     @staticmethod
     def _filter_df_by_step_no(df: pd.DataFrame, step_col: str, step_txt: str) -> pd.DataFrame:
@@ -3212,42 +3158,8 @@ class CsvPlotPanel(QWidget):
         self._rebuild_plot_layout(force=True)
         self.plot()
 
-    @staticmethod
-    def _normalize_columns(df: pd.DataFrame) -> pd.DataFrame:
-        df = df.copy()
-        df.columns = (
-            df.columns.astype(str)
-            .str.replace("\ufeff", "", regex=False)
-            .str.replace("\xa0", " ", regex=False)
-            .str.strip()
-        )
-        return df
-
-    @staticmethod
-    def read_csv_with_fallback(path, **kwargs):
-        """
-        CSV를 여러 인코딩으로 순차 시도해서 읽는다.
-        return:
-            df, used_encoding
-        """
-        encodings = ["utf-8", "utf-8-sig", "cp949", "euc-kr"]
-
-        errors_log = []
-        path = Path(path)
-
-        for enc in encodings:
-            try:
-                df = pd.read_csv(path, encoding=enc, low_memory=False, **kwargs)
-                return df, enc
-            except UnicodeDecodeError as e:
-                errors_log.append(f"{enc}: UnicodeDecodeError: {e}")
-            except Exception as e:
-                errors_log.append(f"{enc}: {type(e).__name__}: {e}")
-
-        raise ValueError(
-            f"CSV encoding detection failed for file:\n{path}\n\n"
-            + "\n".join(errors_log)
-        )
+    _normalize_columns = staticmethod(csv_data.normalize_columns)
+    read_csv_with_fallback = staticmethod(csv_data.read_csv_with_fallback)
 
     def _set_combos_items(self, combos, items: list[str]):
         for cb in combos:
@@ -3314,61 +3226,11 @@ class CsvPlotPanel(QWidget):
         if self.df is None:
             return
 
-        cols = list(self.df.columns)
-        lower_map = {c: str(c).strip().lower() for c in cols}
-
-        def pick(candidates: list[str]) -> str | None:
-            for c in cols:
-                if lower_map[c] in candidates:
-                    return c
-
-            norm_map = {c: re.sub(r"[^a-z0-9]", "", lower_map[c]) for c in cols}
-            for c in cols:
-                for cand in candidates:
-                    cand2 = re.sub(r"[^a-z0-9]", "", cand)
-                    if cand2 and cand2 == norm_map[c]:
-                        return c
-
-            for c in cols:
-                v = norm_map[c]
-                for cand in candidates:
-                    cand2 = re.sub(r"[^a-z0-9]", "", cand)
-                    if cand2 and cand2 in v:
-                        return c
-            return None
-
-        self._step_no_col = pick([
-            "step no", "stepno", "step number", "stepnumber",
-            "step_no", "step-no", "step",
-        ])
-        self._step_name_col = pick([
-            "step name", "stepname", "step desc", "stepdesc", "step description",
-            "recipe step name", "recipestepname",
-        ])
+        self._step_no_col = csv_data.step_number_column(self.df)
+        self._step_name_col = csv_data.step_name_column(self.df)
 
     def _step_info_at(self, t: pd.Timestamp) -> tuple[str | None, str | None]:
-        times = self._step_times
-        if times is None:
-            return None, None
-        pos = times.searchsorted(t, side="right") - 1
-        if pos < 0:
-            return None, None
-
-        row = times.index[pos]
-        step_no = None
-        step_name = None
-
-        if self._step_no_col:
-            v = self.df.at[row, self._step_no_col]
-            if pd.notna(v):
-                step_no = str(v)
-
-        if self._step_name_col:
-            v = self.df.at[row, self._step_name_col]
-            if pd.notna(v):
-                step_name = str(v)
-
-        return step_no, step_name
+        return csv_data.step_at(self.df, self._step_times, t, self._step_no_col, self._step_name_col)
 
     def _step_info_at_x_value(self, x_value: float) -> tuple[str | None, str | None]:
         if not self.x_is_datetime:
@@ -3382,12 +3244,7 @@ class CsvPlotPanel(QWidget):
     def load_csv(self, path: str | Path):
         path = Path(path)
         try:
-            df, _ = self.read_csv_with_fallback(path)
-            if df.empty:
-                raise ValueError("CSV file is empty")
-            df = self._normalize_columns(df)
-            if df.columns.has_duplicates:
-                raise ValueError("Column names are duplicated after normalization.")
+            df = csv_data.load_frame(path)
         except Exception as e:
             QMessageBox.critical(
                 self,
@@ -3409,59 +3266,26 @@ class CsvPlotPanel(QWidget):
         self._detect_step_columns()
         self.btn_step_stats.setEnabled(self._step_no_col is not None)
 
-        self.x_col = df.columns[0]
-        x_series = df[self.x_col]
-        x_dt = pd.to_datetime(x_series, errors="coerce")
-        valid_dt = int(x_dt.notna().sum())
+        axis = csv_data.prepare_axis(df, bool(self._step_no_col or self._step_name_col))
+        self._set_axis(axis)
+        candidates = (c for c in df.columns if c not in [self.x_col, "_x"])
+        self._set_sensor_options(csv_data.numeric_columns(df, candidates))
 
-        self._full_x_min_dt = None
-        self._full_x_max_dt = None
-        self._full_x_min_num = None
-        self._full_x_max_num = None
-
-        self._step_times = None
-        if valid_dt > 0 and valid_dt >= int(len(x_series) * 0.8):
-            self.x_is_datetime = True
-            df["_x"] = x_dt
-            if self._step_no_col or self._step_name_col:
-                self._step_times = x_dt.dropna().sort_values(kind="stable")
-            self._min_zoom_span = 2000.0
-
-            self._setup_x_range_datetime(df["_x"])
+    def _set_axis(self, axis: csv_data.TimeAxis):
+        self.x_col = axis.column
+        self.x_is_datetime = axis.is_datetime
+        self._step_times = axis.step_times
+        self._min_zoom_span = axis.min_zoom_span
+        self._full_x_min_dt = self._full_x_max_dt = None
+        self._full_x_min_num, self._full_x_max_num = axis.minimum, axis.maximum
+        if axis.is_datetime:
+            self._setup_x_range_datetime(self.df["_x"])
             self.range_stack.setCurrentWidget(self.dt_widget)
         else:
-            self.x_is_datetime = False
-            x_num = pd.to_numeric(x_series, errors="coerce")
-            if x_num.notna().sum() == 0:
-                df["_x"] = range(len(df))
-                self.x_col = "(index)"
-            else:
-                df["_x"] = x_num
-
-            xv = pd.to_numeric(df["_x"], errors="coerce").dropna().sort_values()
-            step = 0.0
-            if len(xv) >= 3:
-                diffs = xv.diff().dropna()
-                diffs = diffs[diffs > 0]
-                if not diffs.empty:
-                    step = float(diffs.median())
-            self._min_zoom_span = float(step * 2.0) if step > 0 else 0.0
-
-            if not xv.empty:
-                self._full_x_min_num = float(xv.min())
-                self._full_x_max_num = float(xv.max())
-
-            self._setup_x_range_numeric(df["_x"])
+            self._setup_x_range_numeric(axis.minimum, axis.maximum)
             self.range_stack.setCurrentWidget(self.num_widget)
 
-        y_candidates: list[str] = []
-        for c in df.columns:
-            if c in [self.x_col, "_x"]:
-                continue
-            s = pd.to_numeric(df[c], errors="coerce")
-            if s.notna().any():
-                y_candidates.append(c)
-
+    def _set_sensor_options(self, y_candidates: list[str]):
         self._y_candidates = y_candidates[:]
         self._set_combos_items(self.y_combos, y_candidates)
         self._set_combos_items(self.y2_combos, y_candidates)
@@ -3492,10 +3316,7 @@ class CsvPlotPanel(QWidget):
             self._clear_plot_all()
             return
 
-        if len(y_candidates) > 0:
-            self.y_combos[0].setCurrentText(y_candidates[0])
-        else:
-            self.y_combos[0].setCurrentText(NONE_ITEM)
+        self.y_combos[0].setCurrentText(y_candidates[0])
 
         default_left = self._selected_cols(self.y_combos)
         for a in self._areas:
@@ -3515,16 +3336,7 @@ class CsvPlotPanel(QWidget):
 
         self._refresh_x_range_buttons()
 
-    def _setup_x_range_numeric(self, x_num: pd.Series):
-        x_valid = pd.to_numeric(x_num, errors="coerce").dropna()
-        if x_valid.empty:
-            self.num_start.setRange(0, 0)
-            self.num_end.setRange(0, 0)
-            self.num_start.setValue(0)
-            self.num_end.setValue(0)
-            return
-        xmin = float(x_valid.min())
-        xmax = float(x_valid.max())
+    def _setup_x_range_numeric(self, xmin: float, xmax: float):
         self.num_start.setRange(xmin, xmax)
         self.num_end.setRange(xmin, xmax)
         self.num_start.setValue(xmin)
