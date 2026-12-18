@@ -13,6 +13,28 @@ import pandas as pd
 
 from gas_usage import CalculationCancelled, GasUsageConfig, SourceChanged, calculate_monthly_usage
 from gas_usage_cache import source_stamp
+from gas_usage_report import inventory_settings
+from gas_usage_sources import LogSelection, overlap_components
+
+
+class SelectionTests(unittest.TestCase):
+    def test_legacy_selection_preserves_unknown_period_for_diagnostics_without_io(self):
+        config = GasUsageConfig("2026-01", "2026-01", filename_period=False)
+        paths = [Path(name) for name in ("TUBE02_late.csv", "TUBE01_unknown.csv", "TUBE01_a.csv")]
+        start, stop = (stamp.value for stamp in config.date_bounds)
+
+        def read_bounds(path):
+            if path == paths[1]:
+                raise OSError("synthetic probe failure")
+            return (stop, stop + 1) if path == paths[0] else (start - 1, start)
+
+        selection = LogSelection(config, paths)
+        selection.select_legacy(read_bounds, lambda *_: None, lambda: False)
+        self.assertEqual(selection.candidates, paths[1:])
+        self.assertEqual(selection.identities, {"TUBE02"})
+        self.assertEqual(selection.bounds, [None, (start - 1, start)])
+        self.assertEqual(overlap_components(selection.candidates, selection.bounds), [[0, 1]])
+        self.assertEqual(inventory_settings(selection)["Skipped outside period"], 1)
 
 
 class AnalysisContracts(unittest.TestCase):
@@ -87,9 +109,11 @@ class AnalysisContracts(unittest.TestCase):
     def test_legacy_range_drift_is_fatal_and_never_publishes_incomplete_totals(self):
         config = GasUsageConfig("2026-01", "2026-01", ("N",), ("O",), filename_period=False)
         start = pd.Timestamp("2026-01-01").value
-        with patch("gas_usage.LogPeriodIndex.bounds", return_value=(start, start)):
-            with self.assertRaisesRegex(SourceChanged, "recording period changed"):
-                calculate_monthly_usage(self.root, config, period_cache=self.cache)
+        with (
+            patch("gas_usage.LogPeriodIndex.bounds", return_value=(start, start)),
+            self.assertRaisesRegex(SourceChanged, "recording period changed"),
+        ):
+            calculate_monthly_usage(self.root, config, period_cache=self.cache)
         result = calculate_monthly_usage(self.root, config, period_cache=self.cache)
         self.assertEqual(result.settings.set_index("Setting").loc["Reused files", "Value"], 0)
         self.assertAlmostEqual(result.monthly.iloc[0]["N2 (ft³)"], 1.0)

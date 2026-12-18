@@ -10,7 +10,7 @@ from PySide6.QtCore import QObject, QStandardPaths, Qt, QThreadPool, QTimer, Sig
 from PySide6.QtWidgets import QApplication
 
 from background_work import background_resources
-from gas_usage_cache import source_stamp
+from utils.source_metadata import source_stamp
 from heater_baseline import HOLD, NORMAL, SUSPECT, assess, connect
 from heater_life import scan, scan_sources
 from heater_settings import load_settings

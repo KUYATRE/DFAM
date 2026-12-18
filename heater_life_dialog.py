@@ -27,7 +27,7 @@ from qfluentwidgets import qconfig
 
 from fluent_ui import FluentComboBox as QComboBox
 from fluent_ui import FluentLineEdit as QLineEdit
-from gas_usage_cache import source_stamp
+from utils.source_metadata import source_stamp
 from heater_baseline import (
     HOLD,
     METRICS,

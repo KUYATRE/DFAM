@@ -1,151 +1,51 @@
 """Integrate recorded gas flow, with one assumed second per repeated-time row."""
 
 from collections import Counter
+from collections.abc import Callable
+from contextlib import closing
 from dataclasses import dataclass
-from datetime import date
-from functools import cached_property
-import os
 from pathlib import Path
-import re
 import sqlite3
 
 import numpy as np
 import pandas as pd
+
+# Keep the public gas_usage names available to existing dialogs and scripts.
+from gas_usage_cache import (
+    ComponentCache, component_cache_keys as component_cache_keys, load_result, query_key, save_result,
+    selection_fingerprint, source_fingerprint, source_stamp,
+)
+from gas_usage_report import (
+    GasUsageResult, build_result, restore_result,
+    HOUR_COLUMNS as HOUR_COLUMNS, ISSUE_COLUMNS as ISSUE_COLUMNS, VOLUME_COLUMNS as VOLUME_COLUMNS,
+    export_gas_usage as export_gas_usage, select_usage_month as select_usage_month,
+    summarize_usage as summarize_usage,
+)
+from gas_usage_sources import (
+    CalculationCancelled, Cancelled, GasUsageConfig, IssueCounts, LogSelection, NS_PER_SECOND, Progress,
+    discover_csv, overlap_components, tube_from_path,
+    DEFAULT_N2 as DEFAULT_N2, DEFAULT_O2 as DEFAULT_O2, EPOCH_ORDINAL as EPOCH_ORDINAL,
+    NS_PER_HOUR as NS_PER_HOUR, proc_log_period as proc_log_period,
+)
 from gas_usage_storage import CSV_CHUNK_ROWS, DiskIntervalStore
-from gas_usage_cache import (ComponentCache, component_cache_keys, load_result, query_key,
-                             save_result, selection_fingerprint, source_fingerprint,
-                             source_stamp)
 
 
 # Exact geometric conversion; retain the standard conditions of the source sccm.
 # NIST Handbook 44, Appendix C: 1 ft^3 = 28 316.846 592 cm^3.
 CM3_PER_FT3 = 28316.846592
-DEFAULT_N2 = ("Low N2(PV)", "High N2(PV)", "POCL N2(PV)", "Door Purge N2(PV)")
-DEFAULT_O2 = ("High O2(PV)", "Low O2(PV)")
-VOLUME_COLUMNS = ["N2 (ft³)", "O2 (ft³)", "N2+O2 (ft³)"]
-HOUR_COLUMNS = ["N2 recorded (h)", "O2 recorded (h)"]
-ISSUE_COLUMNS = ["File", "Issue", "Count"]
 CHANNEL_COLUMNS = ["Month", "Tube", "Gas", "Channel", "Volume (ft³)", "Recorded (h)"]
-NS_PER_SECOND = 1_000_000_000
-NS_PER_HOUR = 3600 * NS_PER_SECOND
 SHORT_GAP_NS = 3 * NS_PER_SECOND
 FILENAME_EARLY_NS = NS_PER_SECOND  # HMI can record a row one second before its named shift.
-EPOCH_ORDINAL = date(1970, 1, 1).toordinal()
-
-
-class CalculationCancelled(Exception):
-    pass
-
-
-@dataclass(frozen=True)
-class GasUsageConfig:
-    """Accept inclusive ISO dates, or YYYY-MM for whole-month callers."""
-    start_month: str
-    end_month: str
-    n2_columns: tuple[str, ...] = DEFAULT_N2
-    o2_columns: tuple[str, ...] = DEFAULT_O2
-    time_column: str = "Time"
-    max_gap_seconds: float | None = None
-    filename_period: bool = True
-
-    @cached_property
-    def date_bounds(self):
-        dates = []
-        for value, is_end in ((self.start_month, False), (self.end_month, True)):
-            if re.fullmatch(r"\d{4}-\d{2}", value):
-                month = pd.Period(value, "M")
-                day = month.end_time.normalize() if is_end else month.start_time
-            else:
-                day = pd.Timestamp(date.fromisoformat(value))
-            dates.append(day)
-        return dates[0], dates[1] + pd.Timedelta(days=1)
-
-    @cached_property
-    def months(self):
-        start, stop = self.date_bounds
-        return pd.period_range(start, stop - pd.Timedelta(days=1), freq="M")
-
-    @cached_property
-    def month_windows(self):
-        start, stop = self.date_bounds
-        return [(str(m), max(start.value, m.start_time.value),
-                 min(stop.value, (m + 1).start_time.value)) for m in self.months]
-
-    def validate(self):
-        start, stop = self.date_bounds
-        if start >= stop:
-            raise ValueError("The start date must be on or before the end date.")
-        if len(self.months) > 120:
-            raise ValueError("Select up to 120 months per calculation.")
-        if self.max_gap_seconds is not None and (not np.isfinite(self.max_gap_seconds) or self.max_gap_seconds <= 0):
-            raise ValueError("The maximum recording gap must be greater than zero seconds.")
-        if not self.time_column.strip():
-            raise ValueError("Enter the time column name.")
-        if not self.n2_columns or not self.o2_columns:
-            raise ValueError("Specify at least one flow column for each gas (N2 and O2).")
-        all_columns = self.n2_columns + self.o2_columns
-        if len(set(all_columns)) != len(all_columns) or self.time_column in all_columns:
-            raise ValueError("Each gas column must be unique and separate from the time column.")
-
-
-@dataclass
-class GasUsageResult:
-    tubes: pd.DataFrame
-    monthly: pd.DataFrame
-    issues: pd.DataFrame
-    files: pd.DataFrame
-    settings: pd.DataFrame
-    channels: pd.DataFrame
 
 
 def normalize_column(value):
     return str(value).replace("\ufeff", "").replace("\xa0", " ").strip()
 
 
-def tube_from_path(path):
-    """Filename is authoritative, with a tube-directory fallback."""
-    path = Path(path)
-    for value in (path.stem.split("_")[0], path.parent.name):
-        match = re.fullmatch(r"(?:TUBE|T|RT)[\s-]*0*(\d+)", value, re.IGNORECASE)
-        if match:
-            return f"TUBE{int(match[1]):02d}"
-    return None
-
-
-def proc_log_period(path):
-    """TUBE##_YYMMDD_0/8/16, with a fixed eight-hour recording window."""
-    match = re.fullmatch(r"TUBE(\d+)_(\d{6})_(\d{1,2})", Path(path).stem, re.IGNORECASE)
-    if match is None or int(match[1]) < 1 or int(match[3]) not in (0, 8, 16):
-        return None
-    stamp = match[2]
-    try:
-        day = date(2000 + int(stamp[:2]), int(stamp[2:4]), int(stamp[4:])).toordinal()
-    except ValueError:
-        return None
-    start = ((day - EPOCH_ORDINAL) * 24 + int(match[3])) * NS_PER_HOUR
-    return f"TUBE{int(match[1]):02d}", (start, start + 8 * NS_PER_HOUR)
-
-
 def read_flow_csv(path, config, encoding="utf-8-sig"):
     wanted = {config.time_column, *config.n2_columns, *config.o2_columns, "Tube ID", "TubeID"}
     return pd.read_csv(path, encoding=encoding, dtype=str, chunksize=CSV_CHUNK_ROWS,
                        usecols=lambda c: normalize_column(c) in wanted)
-
-
-class IssueCounts:
-    def __init__(self):
-        self.counts = Counter()
-
-    def append(self, issue):
-        file, message, count = issue
-        self.counts[file, message] += int(count)
-
-    def extend(self, other):
-        for row in other:
-            self.append(row)
-
-    def __iter__(self):
-        return ([file, message, count] for (file, message), count in self.counts.items())
 
 
 def parse_times(raw):
@@ -497,31 +397,6 @@ class DirectIntervalStore:
         self.totals.add(tube, gas, start, end, frame["q0"].to_numpy(), frame["q1"].to_numpy(), channels)
 
 
-def overlap_components(paths, bounds):
-    """Only files with potentially overlapping actual time ranges need disk ordering."""
-    tubes = {}
-    for index, path in enumerate(paths):
-        tubes.setdefault(tube_from_path(path), []).append(index)
-    components = []
-    for indices in tubes.values():
-        if any(bounds[i] is None for i in indices):
-            components.append(indices)
-            continue
-        group, covered = [], None
-        for index in sorted(indices, key=lambda i: (bounds[i][0], i)):
-            start, end = bounds[index]
-            if covered is not None and start >= covered:
-                components.append(group)
-                group = []
-            group.append(index)
-            # Equal-time-only files still contain one-second assumed samples.
-            extent = max(end, start + 1)
-            covered = extent if len(group) == 1 else max(covered, extent)
-        if group:
-            components.append(group)
-    return components
-
-
 def integrate_intervals(store, config, issues, paths, cancelled=lambda: False, cooperate=lambda: None):
     """Read ordered disk batches, carrying covered-end state across boundaries."""
     totals = IntervalTotals(config)
@@ -569,57 +444,124 @@ def integrate_intervals(store, config, issues, paths, cancelled=lambda: False, c
     return totals
 
 
-def summarize_usage(integrated, identities, config):
-    months = config.months.astype(str)
-    index = pd.MultiIndex.from_tuples(
-        [(month, tube) for month in months for tube in sorted(identities)],
-        names=["Month", "Tube"])
-    tubes = pd.DataFrame(index=index)
-    for gas in ("N2", "O2"):
-        subset = integrated[integrated["Gas"] == gas].set_index(["Month", "Tube"])
-        tubes[f"{gas} (ft³)"] = subset["Volume"]
-        tubes[f"{gas} recorded (h)"] = subset["Hours"]
-    tubes["N2+O2 (ft³)"] = tubes["N2 (ft³)"] + tubes["O2 (ft³)"]
-    tubes["Status"] = np.where(tubes[VOLUME_COLUMNS[:2]].isna().all(axis=1), "No data",
-                              np.where(tubes[VOLUME_COLUMNS[:2]].isna().any(axis=1), "Partial coverage", "Recorded intervals"))
-    tubes = tubes.reset_index()
-    monthly = tubes.groupby(["Month"], as_index=False)[VOLUME_COLUMNS[:2] + HOUR_COLUMNS].sum(min_count=1)
-    monthly["N2+O2 (ft³)"] = monthly["N2 (ft³)"] + monthly["O2 (ft³)"]
-    statuses = tubes.groupby("Month")["Status"].agg(
-        lambda values: "No data" if (values == "No data").all() else
-        ("Partial coverage" if (values != "Recorded intervals").any() else "Recorded intervals"))
-    monthly["Status"] = [statuses.loc[m] for m in monthly["Month"]]
-    return (tubes[["Month", "Tube", *VOLUME_COLUMNS, *HOUR_COLUMNS, "Status"]],
-            monthly[["Month", *VOLUME_COLUMNS, *HOUR_COLUMNS, "Status"]])
+@dataclass
+class _ComponentRunner:
+    """Process ordered groups while retaining progress across cache hits and retries."""
 
+    selection: LogSelection
+    progress: Progress
+    cancelled: Cancelled
+    cooperate: Callable[[], None]
+    temp_parent: Path | None
+    completed: int = 0
 
-def discover_csv(root, cancelled):
-    """Use directory entry types, rather than a Path.is_file stat for every entry."""
-    pending = [root]
-    paths = []
-    while pending:
-        if cancelled():
-            raise CalculationCancelled()
-        directory = pending.pop()
+    def process_file(self, store, index: int, records: list, issues: IssueCounts) -> None:
+        config = self.selection.config
+        path = self.selection.candidates[index]
+        tube = tube_from_path(path)
+        if tube is None:
+            issues.append([str(path), "File excluded because the tube could not be identified from the file or folder name", 1])
+            return
         try:
-            with os.scandir(directory) as entries:
-                for entry in entries:
-                    if cancelled():
-                        raise CalculationCancelled()
-                    try:
-                        if entry.is_dir(follow_symlinks=False):
-                            pending.append(entry.path)
-                        elif entry.name.lower().endswith(".csv") and len(entry.name) > 4 and entry.is_file():
-                            paths.append(Path(entry.path))
-                    except OSError:
-                        continue  # A directory entry can disappear during enumeration.
-        except OSError:
-            continue  # Match pathlib glob's unreadable subtree handling.
-    return sorted(paths)
+            known = self.selection.bounds[index]
+            expected = (known[0] - FILENAME_EARLY_NS, known[1]) if config.filename_period else None
+            record, file_issues = stage_flow_file(
+                store, path, index, tube, config, self.cancelled, self.cooperate, expected_bounds=expected)
+            if not config.filename_period and known is not None:
+                lo, hi = pd.Timestamp(record[3]), pd.Timestamp(record[4])
+                if pd.notna(lo) and (lo.value < known[0] or hi.value > known[1]):
+                    raise SourceChanged("The log's recording period changed during calculation. Run the calculation again.")
+            issues.extend(file_issues)
+            records.append(record)
+        except (ValueError, OSError, pd.errors.ParserError) as exc:
+            issues.append([str(path), f"File excluded: {exc}", 1])
+
+    def integrate(self, component: list[int]) -> tuple[IntervalTotals, list, list, str]:
+        """Try streaming a single independent file. Resolve competing intervals on disk."""
+        records, issues = [], IssueCounts()
+        candidates = self.selection.candidates
+        config = self.selection.config
+        if len(component) == 1:
+            index = component[0]
+            self.progress(self.completed, len(candidates), f"Integrating flow · {candidates[index].name}")
+            direct = DirectIntervalStore(config)
+            try:
+                self.process_file(direct, index, records, issues)
+            except NeedsDiskOrdering:
+                pass  # File staging is atomic; no partial totals or records survive.
+            else:
+                self.completed += 1
+                return direct.totals, records, list(issues), "direct"
+
+        with DiskIntervalStore(self.cancelled, temp_parent=self.temp_parent) as store:
+            for index in component:
+                self.progress(self.completed, len(candidates), f"Integrating flow · {candidates[index].name}")
+                self.process_file(store, index, records, issues)
+                self.completed += 1
+            self.progress(self.completed, len(candidates), "Resolving overlaps and calculating monthly totals")
+            totals = integrate_intervals(store, config, issues, candidates, self.cancelled, self.cooperate)
+        return totals, records, list(issues), "disk"
+
+    def calculate(self, component: list[int], cache: ComponentCache, query: str,
+                  initial_stamps: dict | None) -> tuple[IntervalTotals, list, list, str]:
+        if self.cancelled():
+            raise CalculationCancelled()
+        if cache.path is None:
+            return self.integrate(component)
+        paths = [self.selection.candidates[i] for i in component]
+        key, fingerprint, cached = cache.lookup(query, paths, initial_stamps)
+        if cached is not None:
+            totals = IntervalTotals(self.selection.config)
+            totals.values = {(tube, gas, month): np.asarray(values, dtype=float)
+                             for tube, gas, month, values in cached["totals"]}
+            self.completed += len(component)
+            self.progress(self.completed, len(self.selection.candidates), "Reusing subtotals for unchanged files")
+            return totals, cached["records"], cached["issues"], "reused"
+
+        totals, records, issues, mode = self.integrate(component)
+        if fingerprint is not None and source_fingerprint(paths) == fingerprint:
+            cache.queue(key, fingerprint, {
+                "totals": [[*group_key, values.tolist()] for group_key, values in totals.values.items()],
+                "records": records, "issues": issues})
+        return totals, records, issues, mode
+
+    def run(self, period_cache: Path | None, key: str,
+            initial_stamps: dict | None) -> tuple[pd.DataFrame, pd.DataFrame, list, Counter]:
+        """Preserve component order, including direct and cached subtotals."""
+        selection = self.selection
+        totals = IntervalTotals(selection.config)
+        records, processing = [], Counter()
+        cache = ComponentCache(period_cache)
+        try:
+            # Canonical shifts stay separate despite touching HMI timestamps or
+            # one-second boundary skew. Copies of one window still overlap.
+            for component in overlap_components(selection.candidates, selection.bounds):
+                partial, rows, issues, mode = self.calculate(component, cache, key, initial_stamps)
+                totals.merge(partial)
+                records.extend(rows)
+                selection.identities.update(row[1] for row in rows)
+                selection.issues.extend(issues)
+                processing[mode] += len(component)
+            count = len(selection.candidates)
+            self.progress(count, count, "Calculating monthly totals")
+            if self.cancelled():
+                raise CalculationCancelled()
+            integrated, channels = totals.frames()
+        except sqlite3.OperationalError:
+            if self.cancelled():
+                raise CalculationCancelled() from None
+            raise
+        finally:
+            cache.close()
+        return integrated, channels, records, processing
 
 
-def calculate_monthly_usage(root, config, progress=lambda done, total, name: None,
-                            cancelled=lambda: False, *, period_cache=None, cooperate=lambda: None, temp_parent=None):
+def calculate_monthly_usage(root: str | Path, config: GasUsageConfig,
+                            progress: Progress = lambda done, total, name: None,
+                            cancelled: Cancelled = lambda: False, *, period_cache: Path | None = None,
+                            cooperate: Callable[[], None] = lambda: None,
+                            temp_parent: Path | None = None) -> GasUsageResult:
+    """Reuse verified results before inspecting legacy CSVs or integrating selected flows."""
     config.validate()
     root = Path(root)
     if not root.is_dir():
@@ -627,38 +569,14 @@ def calculate_monthly_usage(root, config, progress=lambda done, total, name: Non
     paths = discover_csv(root, cancelled)
     if cancelled():
         raise CalculationCancelled()
-    issues, records, identities = IssueCounts(), [], set()
-    candidates, candidate_bounds, rejected_names = [], [], []
-    start, stop = config.date_bounds
-    period_start, period_end = start.value, stop.value
-    prior_boundary_files = next_boundary_files = 0
+    selection = LogSelection(config, paths)
     if config.filename_period:
-        for i, path in enumerate(paths):
-            if cancelled():
-                raise CalculationCancelled()
-            if i % 100 == 0:
-                progress(i, len(paths), "Selecting dates by filename without reading CSV contents")
-            parsed = proc_log_period(path)
-            if parsed is None:
-                rejected_names.append(str(path))
-                issues.append([str(path), "Filename excluded: expected TUBE##_YYMMDD_0/8/16.csv", 1])
-                continue
-            tube, bounds = parsed
-            identities.add(tube)
-            # A prior 16:00 file may end in same-time samples at midnight;
-            # the next 00:00 file may have a slightly early first row.
-            prior_boundary = bounds[1] == period_start
-            next_boundary = bounds[0] == period_end
-            if prior_boundary or next_boundary or period_start <= bounds[0] < period_end:
-                candidates.append(path)
-                candidate_bounds.append(bounds)
-                prior_boundary_files += prior_boundary
-                next_boundary_files += next_boundary
+        selection.select_filenames(progress, cancelled)
 
     initial_stamps = None
     if config.filename_period and period_cache is not None:
         initial_stamps = {}
-        for path in candidates:
+        for path in selection.candidates:
             if cancelled():
                 raise CalculationCancelled()
             initial_stamps[path] = source_stamp(path)
@@ -667,7 +585,8 @@ def calculate_monthly_usage(root, config, progress=lambda done, total, name: Non
         if period_cache is None:
             return None
         if config.filename_period:
-            return selection_fingerprint(candidates, identities, rejected_names, stamps=stamps)
+            return selection_fingerprint(selection.candidates, selection.identities,
+                                         selection.rejected_names, stamps=stamps)
         return source_fingerprint(paths)
 
     key = query_key(root, config)
@@ -676,217 +595,18 @@ def calculate_monthly_usage(root, config, progress=lambda done, total, name: Non
     if cached is not None:
         if cancelled():
             raise CalculationCancelled()
-        result = GasUsageResult(**cached)
-        result.settings.loc[result.settings["Setting"] == "Result cache", "Value"] = "Reused (source metadata unchanged)"
-        if config.filename_period:
-            for setting, value in (("Scanned files", len(paths)),
-                                   ("Skipped outside period", len(paths) - len(candidates) - len(rejected_names)),
-                                   ("Rejected filename format", len(rejected_names)),
-                                   ("Prior boundary files", prior_boundary_files),
-                                   ("Next boundary files", next_boundary_files)):
-                result.settings.loc[result.settings["Setting"] == setting, "Value"] = value
+        result = restore_result(cached, selection)
         progress(len(paths), len(paths), "Reusing results for unchanged logs")
         return result
+
     if not config.filename_period:
-        index = LogPeriodIndex(period_cache)
-        try:
-            for i, path in enumerate(paths):
-                if cancelled():
-                    raise CalculationCancelled()
-                progress(i, len(paths), "Checking recording dates using the time column (legacy format)")
-                try:
-                    bounds = index.bounds(path, config.time_column, cancelled, cooperate)
-                except (ValueError, OSError, pd.errors.ParserError):
-                    bounds = None
-                if bounds is not None and (bounds[1] < period_start or bounds[0] >= period_end):
-                    tube = tube_from_path(path)
-                    if tube is not None:
-                        identities.add(tube)
-                    continue
-                candidates.append(path)
-                candidate_bounds.append(bounds)
-        finally:
-            index.close()
-    totals = IntervalTotals(config)
-    completed = 0
-    direct_files, disk_files, reused_files = 0, 0, 0
-    def process_file(store, i, component_records, component_issues):
-        path = candidates[i]
-        tube = tube_from_path(path)
-        if tube is None:
-            component_issues.append([str(path), "File excluded because the tube could not be identified from the file or folder name", 1])
-            return
-        try:
-            known = candidate_bounds[i]
-            expected = (known[0] - FILENAME_EARLY_NS, known[1]) if config.filename_period else None
-            record, file_issues = stage_flow_file(
-                store, path, i, tube, config, cancelled, cooperate, expected_bounds=expected)
-            if not config.filename_period and known is not None:
-                lo, hi = pd.Timestamp(record[3]), pd.Timestamp(record[4])
-                if pd.notna(lo) and (lo.value < known[0] or hi.value > known[1]):
-                    raise SourceChanged("The log's recording period changed during calculation. Run the calculation again.")
-            component_issues.extend(file_issues)
-            component_records.append(record)
-        except (ValueError, OSError, pd.errors.ParserError) as exc:
-            component_issues.append([str(path), f"File excluded: {exc}", 1])
-
-    cache = ComponentCache(period_cache)
-
-    def calculate_component(component):
-        nonlocal completed
-        if cancelled():
-            raise CalculationCancelled()
-        component_paths = [candidates[i] for i in component]
-        ck = cf = None
-        if period_cache is not None:
-            stamps = ([source_stamp(p) for p in component_paths] if initial_stamps is None else
-                      [initial_stamps[p] for p in component_paths])
-            ck, cf = component_cache_keys(key, stamps)
-        cached = cache.load(ck, cf)
-        if cached is not None and initial_stamps is not None:
-            # After reading earlier files, do not reuse a cached result for a now-live log.
-            live_key, live_fingerprint = component_cache_keys(
-                key, [source_stamp(p) for p in component_paths])
-            if live_fingerprint != cf:
-                ck, cf = live_key, live_fingerprint
-                cached = None
-        if cached is not None:
-            partial = IntervalTotals(config)
-            partial.values = {(tube, gas, month): np.asarray(values, dtype=float)
-                              for tube, gas, month, values in cached["totals"]}
-            completed += len(component)
-            progress(completed, len(candidates), "Reusing subtotals for unchanged files")
-            return partial, cached["records"], cached["issues"], "reused"
-
-        component_issues = IssueCounts()
-        component_records = []
-        partial = None
-        mode = "direct"
-        if len(component) == 1:
-            i = component[0]
-            progress(completed, len(candidates), f"Integrating flow · {candidates[i].name}")
-            direct = DirectIntervalStore(config)
-            try:
-                process_file(direct, i, component_records, component_issues)
-                partial = direct.totals
-                completed += 1
-            except NeedsDiskOrdering:
-                pass  # File staging is atomic; no partial totals or records survive.
-        if partial is None:
-            mode = "disk"
-            with DiskIntervalStore(cancelled, temp_parent=temp_parent) as store:
-                for i in component:
-                    progress(completed, len(candidates), f"Integrating flow · {candidates[i].name}")
-                    process_file(store, i, component_records, component_issues)
-                    completed += 1
-                progress(completed, len(candidates), "Resolving overlaps and calculating monthly totals")
-                partial = integrate_intervals(store, config, component_issues, candidates, cancelled, cooperate)
-        issue_rows = list(component_issues)
-        if cf is not None and source_fingerprint(component_paths) == cf:
-            cache.queue(ck, cf, {
-                "totals": [[*group_key, values.tolist()] for group_key, values in partial.values.items()],
-                "records": component_records, "issues": issue_rows})
-        return partial, component_records, issue_rows, mode
-
-    def merge_component(component, outcome):
-        nonlocal direct_files, disk_files, reused_files
-        partial, component_records, issue_rows, mode = outcome
-        totals.merge(partial)
-        records.extend(component_records)
-        identities.update(r[1] for r in component_records)
-        issues.extend(issue_rows)
-        if mode == "direct":
-            direct_files += len(component)
-        elif mode == "disk":
-            disk_files += len(component)
-        else:
-            reused_files += len(component)
-
-    try:
-        # Keep canonical shifts separate even if HMI timestamps touch or show
-        # the one-second boundary skew. No synthetic interval bridges files.
-        # Multiple copies claiming the same window still use disk deduplication.
-        for component in overlap_components(candidates, candidate_bounds):
-            merge_component(component, calculate_component(component))
-        progress(len(candidates), len(candidates), "Calculating monthly totals")
-        if cancelled():
-            raise CalculationCancelled()
-        integrated, channels = totals.frames()
-    except sqlite3.OperationalError:
-        if cancelled():
-            raise CalculationCancelled() from None
-        raise
-    finally:
-        cache.close()
-    tubes, monthly = summarize_usage(integrated, identities, config)
-    settings = pd.DataFrame([
-        ["Root", str(root.resolve())], ["Months", f"{config.months[0]} ~ {config.months[-1]}"],
-        ["Date range", f"{start.date()} ~ {(stop - pd.Timedelta(days=1)).date()}"],
-        ["File selection", "Filename TUBE##_YYMMDD_0/8/16; selected dates plus adjacent midnight boundary shifts; clip by actual time"
-         if config.filename_period else "Legacy mode: actual timestamp bounds intersect query"],
-        ["Scanned files", len(paths)], ["Candidate files", len(candidates)],
-        ["Prior boundary files", prior_boundary_files],
-        ["Next boundary files", next_boundary_files],
-        ["Skipped outside period", len(paths) - len(candidates) - len(rejected_names)],
-        ["Rejected filename format", len(rejected_names)],
-        ["Processing", f"Streaming {CSV_CHUNK_ROWS} rows per batch; isolated ordered files integrate directly; disk ordering only for overlaps"],
-        ["Direct streaming files", direct_files], ["Disk ordering files", disk_files],
-        ["Reused files", reused_files],
-        ["Result cache", "Fresh calculation"],
-        ["Time", config.time_column], ["N2 sccm columns", ", ".join(config.n2_columns)],
-        ["O2 sccm columns", ", ".join(config.o2_columns)],
-        ["Maximum gap (s)", "Unlimited" if config.max_gap_seconds is None else config.max_gap_seconds],
-        ["Formula", "(sum((q0+q1)/2 * effective_seconds/60) + sum(repeated_row_rate/60)) / 28316.846592"],
-        ["Short timestamp gaps", "0 ≤ elapsed < 3 s counts as 1 s; 3 s or more uses elapsed time. Actual timestamps govern calendar clipping."],
-        ["Repeated timestamps", "Each additional same-time row contributes one second at its own rate, in its timestamp month"],
-        ["Gap limit precedence", "The optional maximum gap applies to positive raw elapsed time before short-gap weighting; same-time samples remain included."],
-        ["Excluded rows", "Remove backwards rows; filename mode permits up to 1 second early, otherwise excludes rows outside the named 8-hour window"],
-        ["Volume basis", "ft³ at the same standard conditions as the source sccm; no T/P correction"],
-        ["Scope", "Recorded process intervals only; excludes unlogged idle/purge usage and final-sample extrapolation"],
-        ["Overlap", "Canonical shifts are independent. Legacy/same-window overlaps count once per Tube/gas, earliest start then file path; uncovered tails retained."],
-        ["Missing", "Blank is unavailable, not zero. Monthly totals sum available Tube values."],
-        ["Recorded hours", "Monthly hours are summed Tube-hours, not elapsed calendar hours"],
-    ], columns=["Setting", "Value"])
-    result = GasUsageResult(tubes, monthly, pd.DataFrame(list(issues), columns=ISSUE_COLUMNS),
-                          pd.DataFrame(records, columns=["File", "Tube", "Rows", "First", "Last"]),
-                          settings, channels)
+        with closing(LogPeriodIndex(period_cache)) as index:
+            selection.select_legacy(
+                lambda path: index.bounds(path, config.time_column, cancelled, cooperate), progress, cancelled,
+            )
+    runner = _ComponentRunner(selection, progress, cancelled, cooperate, temp_parent)
+    integrated, channels, records, processing = runner.run(period_cache, key, initial_stamps)
+    result = build_result(root, selection, integrated, channels, records, processing, CSV_CHUNK_ROWS)
     if fingerprint is not None and current_fingerprint() == fingerprint:
         save_result(period_cache, key, fingerprint, result)
     return result
-
-
-def select_usage_month(result, month):
-    """Slice volumes for export; keep original file diagnostics and their scan scope."""
-    settings = result.settings.copy()
-    settings.loc[settings["Setting"] == "Months", "Value"] = f"{month} ~ {month}"
-    dates = settings["Setting"] == "Date range"
-    start, end = settings.loc[dates, "Value"].iloc[0].split(" ~ ")
-    period = pd.Period(month, "M")
-    first = max(start, str(period.start_time.date()))
-    last = min(end, str(period.end_time.date()))
-    settings.loc[dates, "Value"] = f"{first} ~ {last}"
-    settings.loc[len(settings)] = ["Review scan scope", f"{start} ~ {end}"]
-    return GasUsageResult(
-        result.tubes[result.tubes["Month"] == month].copy(),
-        result.monthly[result.monthly["Month"] == month].copy(),
-        result.issues.copy(), result.files.copy(), settings,
-        result.channels[result.channels["Month"] == month].copy())
-
-
-def export_gas_usage(result, path):
-    with pd.ExcelWriter(path, engine="openpyxl") as writer:
-        for name, frame in (("Monthly totals", result.monthly), ("Tube monthly", result.tubes),
-                            ("Channel monthly", result.channels),
-                            ("Review", result.issues), ("Files", result.files), ("Settings", result.settings)):
-            frame.to_excel(writer, sheet_name=name, index=False)
-            sheet = writer.sheets[name]
-            sheet.freeze_panes = "A2"
-            sheet.auto_filter.ref = sheet.dimensions
-            for column in sheet.columns:
-                letter = column[0].column_letter
-                sheet.column_dimensions[letter].width = min(64, max(15, len(str(column[0].value)) + 3))
-                for cell in column[1:]:
-                    if isinstance(cell.value, float):
-                        cell.number_format = "0.000000"
-                    elif isinstance(cell.value, str):
-                        cell.data_type = "s"

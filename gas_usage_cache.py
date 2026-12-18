@@ -9,6 +9,8 @@ import time
 
 import pandas as pd
 
+from utils.source_metadata import source_stamp
+
 # Bump when accounting or result semantics change.
 RESULT_CACHE_VERSION = "v3.12-1"
 FRAME_NAMES = ("tubes", "monthly", "issues", "files", "settings", "channels")
@@ -18,14 +20,6 @@ def query_key(root, config):
     from dataclasses import asdict
     value = [RESULT_CACHE_VERSION, str(Path(root).resolve()), asdict(config)]
     return hashlib.sha256(json.dumps(value, sort_keys=True).encode("utf-8")).hexdigest()
-
-
-def source_stamp(path):
-    try:
-        stat = path.stat()
-        return (str(path.resolve()), stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
-    except OSError:
-        return None
 
 
 def fingerprint_stamps(stamps):
@@ -118,6 +112,19 @@ class ComponentCache:
         if self.connection is None:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             self.connection = sqlite3.connect(str(self.path), timeout=1)
+
+    def lookup(self, query: str, paths: list[Path], initial_stamps: dict | None):
+        """Recheck hits against live files before trusting the initial scan's metadata."""
+        stamps = ([source_stamp(p) for p in paths] if initial_stamps is None else
+                  [initial_stamps[p] for p in paths])
+        key, fingerprint = component_cache_keys(query, stamps)
+        cached = self.load(key, fingerprint)
+        if cached is not None and initial_stamps is not None:
+            # Earlier components can take long enough for a live log to change.
+            live_key, live_fingerprint = component_cache_keys(query, [source_stamp(p) for p in paths])
+            if live_fingerprint != fingerprint:
+                return live_key, live_fingerprint, None
+        return key, fingerprint, cached
 
     def load(self, key, fingerprint):
         if self.disabled or fingerprint is None:
