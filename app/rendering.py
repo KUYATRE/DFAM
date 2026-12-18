@@ -9,6 +9,7 @@ from PySide6.QtWidgets import QDialog
 from app.chart_widgets import chart_colors
 from app.plot_area import PlotArea
 from app.plot_dialogs import YScaleDialog
+from process_logs.comparison import comparison_series, short_label
 from process_logs.plot_data import finite_samples
 
 
@@ -177,3 +178,67 @@ def edit_compare_scale(parent, area: PlotArea, side: str):
         ax.setRange(float(ymin2), float(ymax2))
         ax.applyNiceNumbers()
     return
+
+
+def render_comparison(area: PlotArea, paths, x_mode, y_cols, step_txt, tube_labels) -> int:
+    area.compare_x_mode = x_mode
+
+    chart = area.chart
+    chart.legend().setVisible(True)
+
+    ax_x = QValueAxis()
+    ax_x.setTickCount(6)
+    ax_x.setTitleText("Elapsed (s)" if "Elapsed" in x_mode else "Index")
+    area.axis_x_num = ax_x
+    chart.addAxis(ax_x, Qt.AlignBottom)
+
+    ax_l = QValueAxis()
+    ax_l.setTickCount(6)
+    area.axis_y_left = ax_l
+    chart.addAxis(ax_l, Qt.AlignLeft)
+
+    colors = line_colors()
+    bounds = []
+    plotted_files = set()
+    step_names = set()
+    for path, column, xs, ys in comparison_series(paths, x_mode, y_cols, step_txt, step_names):
+        bounds.append((float(xs.min()), float(xs.max()), float(ys.min()), float(ys.max())))
+        step_tag = f" | Step={step_txt}" if step_txt else ""
+        label = tube_labels[path] if tube_labels else short_label(path.name)
+        add_series(area, ax_x, ax_l, area.left_series, f"{label}{step_tag} | {column}",
+                   next(colors), xs.to_numpy(), ys.to_numpy())
+        plotted_files.add(path)
+
+    if not plotted_files:
+        return 0
+    global_xmin = min(b[0] for b in bounds)
+    global_xmax = max(b[1] for b in bounds)
+    global_ymin = min(b[2] for b in bounds)
+    global_ymax = max(b[3] for b in bounds)
+    ax_x.setRange(global_xmin, global_xmax)
+    if global_ymin is None or global_ymax is None:
+        global_ymin, global_ymax = 0.0, 1.0
+    if global_ymin == global_ymax:
+        global_ymax = global_ymin + 1.0
+    ax_l.setRange(global_ymin, global_ymax)
+    ax_l.applyNiceNumbers()
+
+    step_name_tag = ""
+    if step_txt and step_names:
+        if len(step_names) == 1:
+            step_name_tag = f" | {next(iter(step_names))}"
+        else:
+            step_name_tag = " | (multiple step names)"
+
+    area.titlebar.setText(
+        f"COMPARE ({'Δt' if 'Elapsed' in x_mode else 'Index'})"
+        + (f" | Step={step_txt}" if step_txt else "")
+        + step_name_tag
+    )
+    area.view._layout_bands()
+
+    area.compare_active = True
+    area.compare_full_xmin = float(global_xmin)
+    area.compare_full_xmax = float(global_xmax)
+
+    return len(plotted_files)

@@ -6,7 +6,10 @@ from dataclasses import dataclass
 from threading import Event
 
 import pandas as pd
-from process_logs import csv_data
+from process_logs import csv_data, comparison
+from process_logs.statistics import load_reference
+from process_logs.discovery import scan_logs
+from app.rendering import render_comparison
 from ui_theme import apply_chrome_input_styles, apply_shadow
 from step_statistics import calculate_step_statistics, StepStatisticsDialog
 from reference_comparison import ReferenceComparisonDialog
@@ -225,39 +228,6 @@ class AppSettingsDialog(QDialog):
 
 def build_app_stylesheet() -> str:
     return app_stylesheet()
-
-
-def scan_logs(root_dir: Path) -> pd.DataFrame:
-    """
-    root_dir 하위 모든 csv를 스캔해서 파일명 기반 메타를 DataFrame으로 반환.
-    columns: path, tube, recipe, job_id, date, time, dt
-    """
-    rows = []
-    for p in root_dir.rglob("*.csv"):
-        meta = parse_log_filename(p)
-        if meta is None:
-            continue
-        rows.append({
-            "path": str(meta.path),
-            "tube": meta.tube,
-            "recipe": meta.recipe,
-            "job_id": meta.job_id,
-            "date": meta.date_str,
-            "time": meta.time_str,
-            "dt": meta.dt,
-        })
-
-    df = pd.DataFrame(rows)
-    if df.empty:
-        return df
-
-    df["date_dt"] = pd.to_datetime(df["date"], format="%Y%m%d", errors="coerce")
-    df = (
-        df.dropna(subset=["date_dt"])
-          .sort_values(["date_dt", "tube", "recipe", "job_id"])
-          .reset_index(drop=True)
-    )
-    return df
 
 
 def extract_history_meta_from_first_row(p: Path) -> dict[str, object]:
@@ -1144,17 +1114,7 @@ class CsvPlotPanel(QWidget):
         apply_chrome_input_styles(dlg)
         dlg.exec()
 
-    @staticmethod
-    def _load_statistics_for_comparison(path):
-        df, _ = CsvPlotPanel.read_csv_with_fallback(path)
-        df = csv_data.normalize_columns(df)
-        if df.empty:
-            raise ValueError('The log contains no data to analyze.')
-        step_col = CsvPlotPanel._detect_step_no_column_in_df(df)
-        name_col = CsvPlotPanel._detect_step_name_column_in_df(df)
-        if step_col is None or step_col == name_col:
-            raise ValueError('The reference log has no step number column.')
-        return calculate_step_statistics(df, df.columns[0], step_col, name_col)
+    _load_statistics_for_comparison = staticmethod(load_reference)
 
     def show_reference_comparison(self, target_statistics, parent=None):
         dlg = ReferenceComparisonDialog(target_statistics, self.csv_path,
@@ -1280,53 +1240,11 @@ class CsvPlotPanel(QWidget):
 
         QMessageBox.information(self, "Export", f"Saved:\n{save_path}")
 
-    @staticmethod
-    def _short_compare_label_from_filename(filename: str) -> str:
-        stem = Path(filename).stem
-        parts = stem.split("_")
-        if len(parts) >= 5:
-            parts = parts[:-2]
-        return "_".join(parts) if parts else stem
-
+    _short_compare_label_from_filename = staticmethod(comparison.short_label)
     _detect_step_no_column_in_df = staticmethod(csv_data.step_number_column)
     _detect_step_name_column_in_df = staticmethod(csv_data.step_name_column)
-
-    @staticmethod
-    def _filter_df_by_step_no(df: pd.DataFrame, step_col: str, step_txt: str) -> pd.DataFrame:
-        if not step_txt:
-            return df
-
-        s = df[step_col]
-        try:
-            target = int(step_txt)
-            sn = pd.to_numeric(s, errors="coerce")
-            m = sn.notna() & (sn.astype("int64") == target)
-            return df.loc[m].copy()
-        except Exception:
-            m = s.astype(str).str.strip() == step_txt
-            return df.loc[m].copy()
-
-    def _common_numeric_columns(self, paths: list[Path]) -> list[str]:
-        common: set[str] | None = None
-        for p in paths:
-            try:
-                df, _ = CsvPlotPanel.read_csv_with_fallback(p, nrows=200)
-                df = self._normalize_columns(df)
-            except Exception:
-                continue
-
-            cols = []
-            for c in df.columns[1:]:
-                s = pd.to_numeric(df[c], errors="coerce")
-                if s.notna().any():
-                    cols.append(c)
-
-            if common is None:
-                common = set(cols)
-            else:
-                common &= set(cols)
-
-        return sorted(common) if common else []
+    _filter_df_by_step_no = staticmethod(comparison.filter_step)
+    _common_numeric_columns = staticmethod(comparison.common_numeric_columns)
 
     def compare_files(self, paths: list[Path], target_area: PlotArea | None = None, *, tube_labels=None):
         if not paths:
@@ -1358,163 +1276,13 @@ class CsvPlotPanel(QWidget):
             area = self._areas[0]
         area.clear()
 
-        area.compare_x_mode = x_mode
-
-        chart = area.chart
-        chart.legend().setVisible(True)
-
-        ax_x = QValueAxis()
-        ax_x.setTickCount(6)
-        ax_x.setTitleText("Elapsed (s)" if "Elapsed" in x_mode else "Index")
-        area.axis_x_num = ax_x
-        chart.addAxis(ax_x, Qt.AlignBottom)
-
-        ax_l = QValueAxis()
-        ax_l.setTickCount(6)
-        area.axis_y_left = ax_l
-        chart.addAxis(ax_l, Qt.AlignLeft)
-
-        used_colors = set()
-        color_gen = self._unique_color_generator()
-
-        def pick_color():
-            while True:
-                c = next(color_gen)
-                if c not in used_colors:
-                    used_colors.add(c)
-                    return QColor(c)
-
-        global_xmin, global_xmax = None, None
-        global_ymin, global_ymax = None, None
-
-        plotted_files = set()
-        step_names: set[str] = set()
-
-        for p in paths:
-            try:
-                df, _ = CsvPlotPanel.read_csv_with_fallback(p)
-                if df.empty:
-                    continue
-                df = self._normalize_columns(df)
-            except Exception:
-                continue
-
-            step_col = self._detect_step_no_column_in_df(df)
-            step_name_col = self._detect_step_name_column_in_df(df)
-
-            if step_txt:
-                if not step_col or step_col not in df.columns:
-                    continue
-                df = self._filter_df_by_step_no(df, step_col, step_txt)
-                if df.empty:
-                    continue
-
-                if step_name_col and step_name_col in df.columns:
-                    sn_series = df[step_name_col].astype(str).str.strip()
-                    sn_series = sn_series[
-                        sn_series.notna() & (sn_series != "") & (sn_series.str.lower() != "nan")
-                    ]
-                    if not sn_series.empty:
-                        step_names.add(sn_series.iloc[0])
-
-            x_raw = df[df.columns[0]]
-            x_dt = pd.to_datetime(x_raw, errors="coerce")
-            is_dt = x_dt.notna().sum() >= int(len(x_raw) * 0.8)
-
-            if "Elapsed" in x_mode:
-                if not is_dt:
-                    continue
-                tmp = df.copy()
-                tmp["_xdt"] = x_dt
-                tmp = tmp.dropna(subset=["_xdt"])
-                if tmp.empty:
-                    continue
-                tmp = tmp.sort_values("_xdt").reset_index(drop=True)
-
-                t0 = tmp["_xdt"].iloc[0]
-                x_vals = (tmp["_xdt"] - t0).dt.total_seconds().astype("float64")
-                df_use = tmp
-            else:
-                df_use = df.copy()
-                if is_dt:
-                    df_use["_xdt"] = x_dt
-                    df_use = df_use.sort_values("_xdt").reset_index(drop=True)
-                else:
-                    df_use = df_use.reset_index(drop=True)
-                x_vals = pd.Series(range(len(df_use)), dtype="float64")
-
-            for yc in y_cols:
-                if yc not in df_use.columns:
-                    continue
-                y_vals = pd.to_numeric(df_use[yc], errors="coerce")
-
-                m = x_vals.notna() & y_vals.notna()
-                if m.sum() == 0:
-                    continue
-
-                xs = x_vals[m].astype("float64")
-                ys = y_vals[m].astype("float64")
-
-                xmin, xmax = float(xs.min()), float(xs.max())
-                ymin, ymax = float(ys.min()), float(ys.max())
-
-                global_xmin = xmin if global_xmin is None else min(global_xmin, xmin)
-                global_xmax = xmax if global_xmax is None else max(global_xmax, xmax)
-                global_ymin = ymin if global_ymin is None else min(global_ymin, ymin)
-                global_ymax = ymax if global_ymax is None else max(global_ymax, ymax)
-
-                s = QLineSeries()
-                step_tag = f" | Step={step_txt}" if step_txt else ""
-                short_name = tube_labels[p] if tube_labels else self._short_compare_label_from_filename(p.name)
-                s.setName(f"{short_name}{step_tag} | {yc}")
-
-                pen = s.pen()
-                pen.setWidthF(1.6)
-                pen.setColor(pick_color())
-                s.setPen(pen)
-
-                s.replaceNp(xs.to_numpy(), ys.to_numpy())
-
-                chart.addSeries(s)
-                s.attachAxis(ax_x)
-                s.attachAxis(ax_l)
-                area.left_series.append(s)
-
-                plotted_files.add(p)
-
-        if not plotted_files or global_xmin is None:
+        count = render_comparison(area, paths, x_mode, y_cols, step_txt, tube_labels)
+        if not count:
             QMessageBox.information(self, "Compare", "No data to compare")
             return
-
-        ax_x.setRange(global_xmin, global_xmax)
-        if global_ymin is None or global_ymax is None:
-            global_ymin, global_ymax = 0.0, 1.0
-        if global_ymin == global_ymax:
-            global_ymax = global_ymin + 1.0
-        ax_l.setRange(global_ymin, global_ymax)
-        ax_l.applyNiceNumbers()
-
-        step_name_tag = ""
-        if step_txt and step_names:
-            if len(step_names) == 1:
-                step_name_tag = f" | {next(iter(step_names))}"
-            else:
-                step_name_tag = " | (multiple step names)"
-
-        area.titlebar.setText(
-            f"COMPARE ({'Δt' if 'Elapsed' in x_mode else 'Index'})"
-            + (f" | Step={step_txt}" if step_txt else "")
-            + step_name_tag
-        )
         self.status.setText(
-            f"Compare: plotted {len(plotted_files)}/{len(paths)} files | Step={step_txt or 'ALL'} | Y={', '.join(y_cols)}"
+            f"Compare: plotted {count}/{len(paths)} files | Step={step_txt or 'ALL'} | Y={', '.join(y_cols)}"
         )
-        area.view._layout_bands()
-
-        area.compare_active = True
-        area.compare_full_xmin = float(global_xmin)
-        area.compare_full_xmax = float(global_xmax)
-
         self.btn_reset_zoom.setEnabled(True)
         self.btn_add_graph.setEnabled(True)
 

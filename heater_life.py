@@ -11,7 +11,7 @@ import pandas as pd
 
 from utils.source_metadata import source_stamp
 from heater_spike import Response, digest, extract_zone
-from latest_tube_logs import parse_log_filename, recipe_log_directories
+from process_logs.discovery import parse_log_filename, recipe_log_directories
 
 
 @dataclass

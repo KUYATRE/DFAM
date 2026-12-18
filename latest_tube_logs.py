@@ -1,10 +1,11 @@
-"""Select recent RecipeProcLog runs using filename metadata only."""
-
-from dataclasses import dataclass
-from datetime import datetime
-from pathlib import Path
-import re
+"""Pick recent logs from a cancellable filename scan."""
 from threading import Event
+from process_logs.discovery import (
+    LogMeta as LogMeta, parse_log_filename as parse_log_filename,
+    recipe_log_directories as recipe_log_directories, scan_latest_runs,
+    tube_folder_number as tube_folder_number,
+)
+
 
 from PySide6.QtCore import QObject, QRunnable, Qt, QThreadPool, Signal, Slot
 from PySide6.QtWidgets import (
@@ -12,88 +13,6 @@ from PySide6.QtWidgets import (
     QHeaderView, QLabel, QTableWidgetItem, QVBoxLayout,
 )
 from qfluentwidgets import ListView, TableWidget
-
-
-@dataclass(frozen=True)
-class LogMeta:
-    path: Path
-    tube: str
-    recipe: str
-    job_id: str
-    date_str: str
-    time_str: str
-    dt: datetime | None
-
-
-def parse_log_filename(path: Path) -> LogMeta | None:
-    if path.suffix.lower() != ".csv":
-        return None
-    fields = path.stem.rsplit("_", 3)
-    if len(fields) != 4 or "_" not in fields[0]:
-        return None
-    prefix, job, day, time = fields
-    tube, recipe = prefix.split("_", 1)
-    if not re.fullmatch(r"[0-9]{8}", day) or not re.fullmatch(r"[0-9]{4}(?:[0-9]{2})?", time):
-        return None
-    try:
-        started = datetime(int(day[:4]), int(day[4:6]), int(day[6:]),
-                           int(time[:2]), int(time[2:4]), int(time[4:] or 0))
-    except ValueError:
-        started = None
-    return LogMeta(path, tube, recipe.strip(), job, day, time, started)
-
-
-_TUBE_FOLDER = re.compile(r"(?:TUBE|(?:AR|RP)CVD\d+-)(\d+)", re.I)
-_OTHER_LOG_FOLDERS = {"alarmhistorylog", "recipehistorylog", "recipedailyhistorylog", "proclog"}
-
-
-def tube_folder_number(name: str) -> int | None:
-    match = _TUBE_FOLDER.fullmatch(name)
-    return int(match[1]) if match else None
-
-
-def recipe_log_directories(root: Path, cancelled, excluded=()):
-    if not root.is_dir():
-        raise OSError(f"Process Logs folder is unavailable: {root}")
-
-    def raise_error(error):
-        raise error
-
-    for folder, directories, files in root.walk(on_error=raise_error):
-        if cancelled():
-            return
-        directories[:] = [name for name in directories
-                          if name.casefold() not in _OTHER_LOG_FOLDERS and folder / name not in excluded]
-        relative = folder.relative_to(root)
-        tube_folder = next((parent for parent in (relative, *relative.parents)
-                            if _TUBE_FOLDER.fullmatch(parent.name)), None)
-        yield folder, tube_folder, files
-
-
-def scan_latest_runs(root: Path, cancelled: Event, excluded=()):
-    """Keep up to five runs for each (tube folder, recipe), and five overall."""
-    groups = {}
-    for folder, tube_folder, files in recipe_log_directories(root, cancelled.is_set, excluded):
-        relative = folder.relative_to(root)
-        if tube_folder is not None:
-            groups.setdefault(str(tube_folder), {})
-        for name in files:
-            if cancelled.is_set():
-                return {}
-            run = parse_log_filename(folder / name)
-            if run is None or run.dt is None or not run.tube or not run.recipe:
-                continue
-            if tube_folder is not None:
-                tube = str(tube_folder)
-            else:
-                tube = str(relative) if relative.parts else run.tube
-            by_recipe = groups.setdefault(tube, {})
-            for key in (None, run.recipe):
-                recent = by_recipe.setdefault(key, [])
-                recent.append(run)
-                recent.sort(key=lambda entry: (entry.dt, entry.path), reverse=True)
-                del recent[5:]
-    return groups
 
 
 class LatestRunScan(QObject):

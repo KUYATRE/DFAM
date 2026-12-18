@@ -1,130 +1,18 @@
-"""Compare a target log with a user-selected reference, without judging quality."""
-
-from dataclasses import dataclass
+"""Reference comparison dialog and public calculation API."""
 from pathlib import Path
-import math
-
-import pandas as pd
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
-    QComboBox, QDialog, QDialogButtonBox, QFileDialog, QHBoxLayout, QLabel,
-    QLineEdit, QMessageBox, QPushButton, QSplitter, QVBoxLayout, QWidget,
+    QDialog, QDialogButtonBox, QFileDialog, QHBoxLayout, QLabel,
+    QMessageBox, QSplitter, QVBoxLayout, QWidget,
 )
-
-from step_statistics import StepStatistics, StepStatisticsDialog, export_statistics_tables
-from qfluentwidgets import PushButton as QPushButton, LineEdit as QLineEdit, TableWidget as QTableWidget
-from fluent_ui import FluentLineEdit as QLineEdit
-from fluent_ui import FluentComboBox as QComboBox
-
-
-
-STEP_COLUMNS = ["Pair", "Step", "Occurrence", "Match", "Reference (s)", "Target (s)",
-                "Delta (s)", "Delta (%)", "Time comparison", "Reference name", "Target name",
-                "Reference samples", "Target samples", "Reference duration basis", "Target duration basis"]
-SENSOR_COLUMNS = ["Pair", "Step", "Occurrence", "Sensor", "Match", "Statistic", "Reference", "Target",
-                  "Delta", "Delta (%)", "Reference valid", "Target valid", "Reference missing", "Target missing"]
-STATISTICS = ["Mean", "Min", "Max", "Std dev"]
-
-
-@dataclass
-class ReferenceComparison:
-    steps: pd.DataFrame
-    sensors: pd.DataFrame
-    notes: list[str]
-
-
-def _difference(reference, target, allowed=True):
-    if not allowed or pd.isna(reference) or pd.isna(target):
-        return float("nan"), float("nan")
-    delta = float(target) - float(reference)
-    if not math.isfinite(delta):
-        return float("nan"), float("nan")
-    percent = delta / abs(float(reference)) * 100 if reference != 0 else float("nan")
-    return delta, percent if math.isfinite(percent) else float("nan")
-
-
-def compare_step_statistics(reference: StepStatistics, target: StepStatistics):
-    def step_map(result, side):
-        mapped = {}
-        for row in result.summary.to_dict("records"):
-            # Missing step numbers cannot establish correspondence between files.
-            key = (row["Step"], row["Occurrence"])
-            if row["Step"] == "(Unknown)":
-                key += (side, row["Segment"])
-            mapped[key] = row
-        return mapped
-
-    def sensor_map(result):
-        mapped = {}
-        for row in result.metrics.to_dict("records"):
-            mapped.setdefault(row["Segment"], {})[row["Sensor"]] = row
-        return mapped
-
-    ref_steps, target_steps = step_map(reference, "reference"), step_map(target, "target")
-    ref_sensors, target_sensors = sensor_map(reference), sensor_map(target)
-    keys = list(target_steps) + [key for key in ref_steps if key not in target_steps]
-    step_rows, sensor_rows = [], []
-    for pair, key in enumerate(keys, start=1):
-        ref, cur = ref_steps.get(key, {}), target_steps.get(key, {})
-        step, occurrence = key[:2]
-        matched = bool(ref and cur)
-        status = "Matched" if matched else ("Target only" if cur else "Reference only")
-        if step == "(Unknown)":
-            status += " (unknown step)"
-        name_differs = matched and bool(ref["Step name"] and cur["Step name"]) and ref["Step name"] != cur["Step name"]
-        if name_differs:
-            status = "Step names differ"
-        comparable = matched and not name_differs
-        ref_time, cur_time = ref.get("Duration (s)", float("nan")), cur.get("Duration (s)", float("nan"))
-        time_allowed = comparable
-        if not comparable:
-            time_status = "Not matched"
-        elif pd.isna(ref_time) or pd.isna(cur_time):
-            time_status, time_allowed = "Time unavailable", False
-        elif ref["Duration basis"] != cur["Duration basis"]:
-            time_status, time_allowed = "Duration basis differs", False
-        elif ref["Duration basis"] == "Last sample (partial)":
-            time_status = "Recorded span only"
-        else:
-            time_status = "Step duration"
-        delta, percent = _difference(ref_time, cur_time, time_allowed)
-        step_rows.append([pair, step, occurrence, status, ref_time, cur_time, delta, percent, time_status,
-                          ref.get("Step name", ""), cur.get("Step name", ""), ref.get("Samples"), cur.get("Samples"),
-                          ref.get("Duration basis", ""), cur.get("Duration basis", "")])
-        ref_metrics = ref_sensors.get(ref.get("Segment"), {})
-        cur_metrics = target_sensors.get(cur.get("Segment"), {})
-        sensors = list(cur_metrics) + [sensor for sensor in ref_metrics if sensor not in cur_metrics]
-        for sensor in sensors:
-            r, t = ref_metrics.get(sensor, {}), cur_metrics.get(sensor, {})
-            sensor_status = status
-            if comparable:
-                sensor_status = "Matched" if r and t else ("Target only" if t else "Reference only")
-            for statistic in STATISTICS:
-                rv, tv = r.get(statistic, float("nan")), t.get(statistic, float("nan"))
-                metric_status = sensor_status
-                if sensor_status == "Matched" and (pd.isna(rv) or pd.isna(tv)):
-                    metric_status = "Value unavailable"
-                delta, percent = _difference(rv, tv, comparable and bool(r and t))
-                sensor_rows.append([pair, step, occurrence, sensor, metric_status, statistic, rv, tv, delta, percent,
-                                    r.get("Valid"), t.get("Valid"), r.get("Missing"), t.get("Missing")])
-    notes = [
-        "The selected log is the reference for comparison. Results do not classify runs as normal or abnormal.",
-        "Delta = target − reference. Percent delta = delta / |reference| × 100. Percent delta is blank when the reference is zero.",
-        "Steps match by number and occurrence, and sensors by column name. Deltas are blank if the step number is missing or the step names differ.",
-        "Steps and sensors found in only one log are marked separately. Missing statistics stay blank.",
-        "Duration deltas are blank when the duration bases differ. For final steps, the delta compares recorded durations only.",
-        "Sensor deltas compare statistics over each full step. The comparison does not align waveforms by elapsed time or trim steps to equal lengths.",
-        "Verify that the recipes and sensor units match. Step numbers and occurrences alone do not establish equivalent process conditions.",
-        "[Reference calculation notes]", *reference.notes, "[Target calculation notes]", *target.notes,
-    ]
-    return ReferenceComparison(pd.DataFrame(step_rows, columns=STEP_COLUMNS),
-                               pd.DataFrame(sensor_rows, columns=SENSOR_COLUMNS), notes)
-
-
-def export_reference_comparison(result, path, reference_path, target_path):
-    metadata = pd.DataFrame({"Notes": [f"Reference: {reference_path}", f"Target: {target_path}", *result.notes]})
-    export_statistics_tables(path, (("Step comparison", result.steps), ("Sensor comparison", result.sensors),
-                                   ("Notes", metadata)))
+from qfluentwidgets import PushButton as QPushButton
+from fluent_ui import FluentLineEdit as QLineEdit, FluentComboBox as QComboBox
+from step_statistics import StepStatisticsDialog
+from process_logs.statistics import (
+    STATISTICS, ReferenceComparison as ReferenceComparison, StepStatistics as StepStatistics,
+    STEP_COLUMNS as STEP_COLUMNS, SENSOR_COLUMNS as SENSOR_COLUMNS,
+    compare_step_statistics, export_reference_comparison,
+)
 
 
 class ReferenceComparisonDialog(QDialog):
