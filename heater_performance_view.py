@@ -11,6 +11,7 @@ from qfluentwidgets import PlainTextEdit, StrongBodyLabel
 
 from fluent_ui import FluentComboBox
 from heater_baseline import connect
+from heater_health_map import HealthMap, delta_text
 from heater_matrix_view import MatrixView, fmt
 from heater_measurements import Policy
 from heater_performance import load_table, zone_cells
@@ -52,7 +53,7 @@ def explain(point, run, zone, policy):
         f"제외 {run.zones[zone]['excluded']}",
     ]
     if p["hpi"] is not None:
-        notes.insert(1, f"저하 {100 - p['hpi']:.2f}% · 여유 소진 {100 - p['hhi']:.2f}%")
+        notes.insert(1, f"기준 대비 승온 속도 {delta_text(p['hpi'])} · 여유 소진 {100 - p['hhi']:.2f}%")
     if p["crossing"]:
         notes.insert(1, "교체 시각을 걸친 Run · 성능 평가 제외")
     if p["abnormal"]:
@@ -82,11 +83,16 @@ class PerformancePage(QWidget):
         bar.addWidget(self.summary, 1)
         split = QSplitter(Qt.Vertical)
         layout.addWidget(split)
+        overview = QTabWidget()
+        split.addWidget(overview)
+        self.health_map = HealthMap()
+        overview.addTab(self.health_map, "Health Map · 기준 대비 성능")
         self.over = table(
             [
                 "Equipment",
                 "Tube",
                 "Zone",
+                "기준 대비",
                 "HPI %",
                 "HHI %",
                 "DR /천 hr",
@@ -103,7 +109,8 @@ class PerformancePage(QWidget):
             ]
         )
         self.over.currentCellChanged.connect(self.choose)
-        split.addWidget(self.over)
+        self.health_map.locationSelected.connect(self.select_location)
+        overview.addTab(self.over, "위치별 결과표")
         detail = QWidget()
         split.addWidget(detail)
         controls = QVBoxLayout(detail)
@@ -114,8 +121,11 @@ class PerformancePage(QWidget):
         self.run.currentIndexChanged.connect(self.select)
         line.addWidget(self.run)
         self.kpi = StrongBodyLabel()
+        self.kpi.setTextFormat(Qt.PlainText)
+        self.kpi.setWordWrap(True)
         self.kpi.setToolTip(
-            "HPI = 승온 속도 / 기준 × 100\nHHI = (EWMA − EOL) / (100 − EOL) × 100, 표시 0~100\n"
+            "기준 대비 = Run HPI − 100 (%)\nHPI = 승온 속도 / 기준 × 100\n"
+            "HHI = (EWMA − EOL) / (100 − EOL) × 100, 표시 0~100\n"
             "DR = 독립 Run HPI 회귀 기울기 × 1000\nRUL = (회귀 HPI − EOL) / |DR| × 1000"
         )
         line.addWidget(self.kpi, 1)
@@ -139,7 +149,7 @@ class PerformancePage(QWidget):
         side.addWidget(self.evidence)
         self.matrix = MatrixView(self)
         tabs.addTab(self.matrix, "Tube 1 기준표 · Cell 근거 및 이력")
-        split.setSizes([190, 440])
+        split.setSizes([285, 345])
         self.detail = detail
         detail.hide()
 
@@ -197,6 +207,7 @@ class PerformancePage(QWidget):
             records.append(
                 (
                     *location,
+                    delta_text(p["hpi"]),
                     *(fmt(p[k]) for k in ("hpi", "hhi", "dr", "rul")),
                     ("⚠ " if p["abnormal"] else "● ") + p["state"],
                     p["confidence"],
@@ -215,23 +226,32 @@ class PerformancePage(QWidget):
             + f"\n예측 보류 {counts['보류']} · 한계 ≤100 hr {counts['대상']} · "
             f"기준 완성 {counts['Complete']} / 일부 {counts['Partial Baseline']} / 없음 {counts['No Baseline']}"
         )
+        self.health_map.display(self.locations)
         self.over.blockSignals(True)
         populate(self.over, records)
         selected = 0
         for i, (loc, points, index, p) in enumerate(self.locations):
             if loc == getattr(self, "location", None):
                 selected = i
-            self.over.item(i, 7).setForeground(QColor(COLORS[p["state"]]))
-            self.over.item(i, 7).setToolTip("\n".join(p["warnings"]) or p["state"])
+            self.over.item(i, 8).setForeground(QColor(COLORS[p["state"]]))
+            self.over.item(i, 8).setToolTip("\n".join(p["warnings"]) or p["state"])
         self.detail.setVisible(bool(records))
         if records:
             self.over.setCurrentCell(selected, 0)
             self.choose(selected)
         self.over.blockSignals(False)
 
+    def select_location(self, index: int):
+        if self.over.currentRow() != index:
+            self.over.setCurrentCell(index, 0)
+        elif self.run.currentIndex() != self.locations[index][2]:
+            # Re-selecting the same tile returns from an older Run to its overview value.
+            self.run.setCurrentIndex(self.locations[index][2])
+
     def choose(self, i, *_):
         if i < 0:
             return
+        self.health_map.select(i)
         self.location, self.points, selected, _ = self.locations[i]
         self.run.blockSignals(True)
         self.run.clear()
@@ -248,7 +268,9 @@ class PerformancePage(QWidget):
         self.policy = Policy(**(p.get("policy") or self.host.cfg.performance))
         self.source = self.report.runs[p["uid"]]
         machine, _, zone = self.location
+        history = "교체 전 기록 · " if self.location in self.report.waiting else ""
         self.kpi.setText(
+            f"{history}Tube {self.location[1]} · {zone}   기준 대비 {delta_text(p['hpi'])}   "
             f"HPI {fmt(p['hpi'])}%   HHI {fmt(p['hhi'])}%   DR {fmt(p['dr'])} %p/천 hr   RUL {fmt(p['rul'])} hr"
         )
         info = explain(p, self.source, zone, self.policy)

@@ -9,7 +9,7 @@ from unittest.mock import patch
 import numpy as np
 import pandas as pd
 
-from heater_forecast import compare, health, hpi, remaining, observed_usage, status, Trend
+from heater_forecast import compare, health, hpi, performance_delta, remaining, observed_usage, status, Trend
 from heater_baseline import connect, add_replacement
 from heater_matrix import modify
 from heater_performance import analyze, prepare, publish, load_table
@@ -540,6 +540,78 @@ class Integration(unittest.TestCase):
 
 
 class DashboardTests(unittest.TestCase):
+    def test_signed_change_before_smoothing(self):
+        from heater_health_map import delta_text
+
+        for rate, expected in [(16, "-20.00%"), (20, "0.00%"), (21, "+5.00%"), (30, "+50.00%")]:
+            self.assertEqual(delta_text(hpi(rate, 20)), expected)
+        self.assertAlmostEqual(performance_delta(hpi(17.3, 21.6)), -19.9074074074)
+        self.assertEqual(delta_text(99.99999), "0.00%")
+        for value in [None, float("nan"), hpi(10, 0), hpi(-1, 20)]:
+            self.assertEqual(delta_text(value), "N/A")
+
+    def test_map_selection_filter_missing_zone_and_replacement(self):
+        import os
+
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtCore import Qt
+        from PySide6.QtWidgets import QApplication
+        from heater_life_dialog import HeaterLifeDialog
+
+        app = QApplication.instance() or QApplication([])
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = Settings(performance=dict(low=400, high=430))
+            with closing(connect(root / "test.sqlite")) as db:
+                prepare(db)
+                data = Measurements(db, root, cfg)
+                first = run(1, [[20]], zone="ZONE2")
+                first.zones.update(run(1, [[10]], zone="ZONE10").zones)
+                data.runs = [
+                    first,
+                    run(2, [[21]], zone="ZONE2", tube=2, recipe="Other"),
+                    run(3, [[16]], zone="ZONE2", tube=2),
+                    run(4, [[16]], zone="ZONE2", tube=2, equipment="B"),
+                ]
+                data.paths = {r.path for r in data.runs}
+                report = analyze(data)
+            with patch.object(HeaterLifeDialog, "load", lambda self: None):
+                host = HeaterLifeDialog(root, database=root / "test.sqlite")
+            host.cfg = cfg
+            page = host.performance
+            page.display(report)
+            grid = page.health_map.grid
+            self.assertEqual((grid.rowCount(), grid.columnCount()), (3, 2))
+            self.assertEqual(grid.horizontalHeaderItem(0).text(), "ZONE2")
+            self.assertEqual(grid.item(0, 0).text(), "0.00%")
+            self.assertEqual(grid.item(1, 0).text(), "-20.00%")
+            self.assertFalse(grid.item(1, 1).flags() & Qt.ItemIsEnabled)
+            self.assertEqual(grid.item(2, 0).text(), "N/A")
+            grid.setCurrentCell(1, 0)
+            self.assertEqual(page.location, ("A", 2, "ZONE2"))
+            self.assertIn("-20.00%", page.kpi.text())
+            self.assertEqual(page.over.item(page.over.currentRow(), 3).text(), "-20.00%")
+            page.run.setCurrentIndex(0)
+            self.assertIn("+5.00%", page.kpi.text())
+            grid.cellClicked.emit(1, 0)
+            self.assertIn("-20.00%", page.kpi.text())
+            page.over.setCurrentCell(0, 0)
+            self.assertEqual(grid.currentColumn(), 1)
+            page.recipe.setCurrentIndex(page.recipe.findText("Other"))
+            self.assertEqual(grid.rowCount(), 1)
+            self.assertEqual(grid.item(0, 0).text(), "+5.00%")
+            page.recipe.setCurrentIndex(0)
+            report.waiting["A", 2, "ZONE2"] = "2026-01-15"
+            page.refresh()
+            self.assertEqual(grid.item(1, 0).text(), "N/A")
+            grid.setCurrentCell(1, 0)
+            self.assertIn("교체 전 기록", page.kpi.text())
+            page.display(None)
+            self.assertEqual(grid.rowCount(), 0)
+            host.reject()
+            host.deleteLater()
+            app.processEvents()
+
     def test_integrated_matrix_and_forecast(self):
         import os
 
@@ -567,6 +639,7 @@ class DashboardTests(unittest.TestCase):
             app.processEvents()
             self.assertEqual(page.over.rowCount(), 1)
             self.assertEqual(page.point["state"], "Attention")
+            self.assertEqual(page.health_map.grid.item(0, 0).text(), "-20.00%")
             self.assertAlmostEqual(page.point["rul"], 2)
             changed = report.resmooth(Policy(alpha=1))
             self.assertEqual(changed.positions["A", 1, "ZONE1"][-1]["ewma"], 80)
@@ -580,6 +653,7 @@ class DashboardTests(unittest.TestCase):
             self.assertIn("run1", page.matrix.grid.item(0, 0).text())
             page.mode.setCurrentIndex(1)
             self.assertFalse(page.matrix.apply.isEnabled())
+            self.assertEqual(page.health_map.grid.item(0, 0).text(), "-20.00%")
             page.run.setCurrentIndex(0)
             self.assertIsNone(page.point["rul"])
             settings = SettingsDialog(cfg, parent=host)

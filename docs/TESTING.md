@@ -57,6 +57,7 @@ Copy-Item metrics.json "$env:TEMP\dfam-prior.json"
 | Heater Life·Spike | heater_life | 불규칙 표본 회귀, MV·Boat·Step 경계, Abort, 원본 재검토, 18·2·13의 Run 중앙값 13, EWMA, 연속 판정, 캐시와 설정 이관, 카드와 상세 화면 |
 | Heater Baseline·Reference·Monitor | heater_reference, heater_life | 안정 구간 자동 선택·고정, 조건별 등록과 교체, 수정·복원·재계산과 과거 시점 재현, 실패 시 이전 기준 유지, 경로 변경과 중복 알림 억제 |
 | Heater 성능·예측 | heater_performance | 3×3 기준·출처, 시간순 보충, 손상·Abort, Revision, 독립 설비와 교체, 실제 Timestamp·품질, 관측 구간 합집합, HPI·HHI·DR·RUL, 회귀 보류, 당시 기준과 현재 기준, 선택 무효화, 설정·차트 전환 |
+| Heater Health Map | heater_performance.DashboardTests | 증감 부호·반올림·결측, 설비 분리, Zone 정렬, 교체 대기, Recipe 필터, 지도·결과표·과거 Run 선택 동기화. Windows에서 [합성 화면](HEATER_HEALTH_MAP.md)과 범례·선택 테두리·상세 연결을 대조한다. |
 | Boat History·Boat/Tube Timeline | boat_timeline | 두 형식 전환, 기간 밖 파일 미개방, 변경분 갱신, 동일 Boat 연속 Abort 1·2·0·1, 횟수 초기화, 겹침·자정·대기시간, 필터·막대 선택·툴팁·스크롤 |
 | 탐색·설정·시작 | fluent_navigation, proc_log_settings, tree_sorting | 버전 표시와 spec·릴리스 일치, 경로 저장·취소·재시작, ProcLog 구분, 자연 정렬·날짜·검색·원본 인덱스, 페이지 전환 시 상태 유지, 계산 중 경로 변경과 종료 |
 

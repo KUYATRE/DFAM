@@ -41,6 +41,8 @@ flowchart TD
     Performance --> Matrix[heater_matrix]
     Performance --> Forecast[heater_forecast]
     Heat --> Views[heater_performance_view / heater_matrix_view / heater_performance_charts]
+    Views --> Map[heater_health_map]
+    Map --> Forecast
     Life --> Discovery
     Life --> Stamp[utils.source_metadata]
     Store --> Stamp

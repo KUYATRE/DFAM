@@ -77,6 +77,13 @@ def hpi(current, reference):
     return 100 * current / reference
 
 
+def performance_delta(run_hpi: float | None) -> float | None:
+    """Signed percentage change from the matched baseline, before smoothing."""
+    if run_hpi is None or not isfinite(run_hpi):
+        return None
+    return run_hpi - 100.0
+
+
 def health(performance, eol):
     if not 0 <= eol < 100:
         raise ValueError("0 ≤ EOL < 100")
