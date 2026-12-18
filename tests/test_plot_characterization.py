@@ -8,9 +8,11 @@ from unittest.mock import patch
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from openpyxl import load_workbook
+from PySide6.QtCore import QPointF, Qt
+from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QDialog, QFileDialog, QMessageBox
 
-from main import CompareDialog, CsvPlotPanel, scan_history_logs
+from main import CompareDialog, CsvPlotPanel, RefLineDialog, scan_history_logs
 
 
 class PlotCharacterizationTests(unittest.TestCase):
@@ -131,6 +133,36 @@ class PlotCharacterizationTests(unittest.TestCase):
         self.area.btn_delete.click()
         self.assertEqual(self.info.call_args.args[2], "At least one graph must remain.")
         self.assertEqual(panel._areas, [self.area])
+
+    def test_mouse_drag_reset_and_double_click_reference_lines(self):
+        self.panel.resize(1150, 780)
+        self.panel.show()
+        rows = "".join(f"2026-01-09 12:00:{i:02},{i}\n" for i in range(11))
+        self.panel.load_csv(self.write("drag.csv", "Time,Temp\n" + rows))
+        self.app.processEvents()
+        area = self.area
+        view = area.view
+
+        def position(fraction):
+            rect = area.chart.plotArea()
+            return view.mapFromScene(QPointF(rect.x() + rect.width() * fraction, rect.center().y()))
+
+        QTest.mouseMove(view.viewport(), position(0.2))
+        self.assertTrue(view.tip_cross.isVisible())
+        QTest.mousePress(view.viewport(), Qt.LeftButton, pos=position(0.15))
+        QTest.mouseMove(view.viewport(), position(0.85))
+        self.assertTrue(view._rubber.isVisible())
+        QTest.mouseRelease(view.viewport(), Qt.LeftButton, pos=position(0.85))
+        self.assertEqual([p.y() for p in area.left_series[0].points()], list(range(2, 9)))
+        QTest.mouseClick(self.panel.btn_reset_zoom, Qt.LeftButton)
+        self.assertEqual(area.left_series[0].count(), 11)
+        middle = area.left_series[0].at(5).x()
+        with patch.object(RefLineDialog, "exec", lambda dialog: QDialog.Accepted), \
+                patch.object(RefLineDialog, "values", lambda dialog: (True, middle, True, "left", 3)):
+            QTest.mouseDClick(view.viewport(), Qt.LeftButton, pos=position(0.5))
+            QTest.mouseRelease(view.viewport(), Qt.LeftButton, pos=position(0.5))
+        self.assertTrue(view._ref_hline.isVisible())
+        self.assertTrue(view._ref_vline.isVisible())
 
     def test_alarm_tube_and_time_filter_grouping_and_reload(self):
         alarm = self.write(
