@@ -75,7 +75,7 @@ class RunHistoryTests(unittest.TestCase):
             finally:
                 finished.set()
 
-        with patch("main.scan_history_logs", side_effect=slow_scan):
+        with patch("process_logs.history.scan_history_logs", side_effect=slow_scan):
             dialog = HistoryDialog(self.root)
             self.addCleanup(dialog.close)
             dialog.show()
@@ -99,7 +99,7 @@ class RunHistoryTests(unittest.TestCase):
     def test_out_of_range_files_are_skipped_before_reading(self):
         self.write_log("RPCVD1-1", "Old_20261124_0800.csv")
         self.write_log("RPCVD1-1", "New_20261125_0800.csv")
-        with patch("main.extract_history_meta_from_first_row", return_value={}) as read:
+        with patch("process_logs.history.extract_history_meta_from_first_row", return_value={}) as read:
             runs = scan_history_logs(self.root, pd.Timestamp("2026-11-25"), pd.Timestamp("2026-11-25"))
         self.assertEqual(runs["recipe"].tolist(), ["New"])
         read.assert_called_once_with(self.root / "RPCVD1-1" / "New_20261125_0800.csv")
